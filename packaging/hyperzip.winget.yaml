@@ -1,0 +1,26 @@
+# Winget package manifest template for HyperZip V2.0 (PRD Section 4.5)
+PackageIdentifier: HyperZip.HyperZip
+PackageVersion: 2.0.0
+PackageLocale: zh-CN
+Publisher: HyperZip Contributors
+PackageName: HyperZip
+License: MIT OR Apache-2.0
+ShortDescription: 基于 Rust 构建的 Windows 极致性能多格式压缩与解压桌面软件
+Tags:
+  - archive
+  - compression
+  - zip
+  - 7z
+  - zstd
+  - rust
+Installers:
+  - Architecture: x64
+    InstallerType: wix
+    Scope: user
+    InstallerSwitches:
+      Silent: /quiet /norestart
+      SilentWithProgress: /passive /norestart
+    InstallerUrl: https://releases.hyperzip.local/v2.0.0/HyperZip-2.0.0-x64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0

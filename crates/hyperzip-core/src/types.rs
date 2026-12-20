@@ -1,0 +1,533 @@
+//! Core domain data structures for HyperZip V2.0.
+
+use crate::encoding::EncodingChoice;
+use crate::security::SecurityPolicy;
+use hyperzip_win::cpu::CoreMode;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// All supported archive & disk image formats (PRD Section 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArchiveFormat {
+    // Full Read/Write Core Formats
+    Zip,
+    SevenZ,
+    Tar,
+    TarGz,
+    TarZst,
+    TarXz,
+    TarBz2,
+    Gz,
+    Zst,
+    Xz,
+    Bz2,
+
+    // Read-Only Compatibility & Image Formats
+    Rar,
+    Iso,
+    Cab,
+    Wim,
+    Dmg,
+    Ar,
+    Deb,
+    Rpm,
+    Cpio,
+    Lzh,
+    Lz4,
+    Vhd,
+    Vhdx,
+}
+
+impl ArchiveFormat {
+    /// Detect format primarily from file extension (supporting compound `.tar.*` extensions),
+    /// with optional magic-byte sniffing fallback.
+    pub fn detect(path: &Path) -> Option<Self> {
+        if let Some(fmt) = Self::from_path_extension(path) {
+            return Some(fmt);
+        }
+        // Fallback to magic-byte sniffing if file exists
+        if let Ok(mut f) = std::fs::File::open(path) {
+            use std::io::Read;
+            let mut buf = [0u8; 512];
+            if let Ok(n) = f.read(&mut buf) {
+                if let Some(fmt) = Self::from_magic(&buf[..n]) {
+                    return Some(fmt);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn from_path_extension(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        // Strip split-volume trailing suffix like `.001` or `.z01`
+        let base_name = strip_volume_suffix(&name);
+
+        if base_name.ends_with(".tar.gz") || base_name.ends_with(".tgz") {
+            return Some(Self::TarGz);
+        }
+        if base_name.ends_with(".tar.zst")
+            || base_name.ends_with(".tzst")
+            || base_name.ends_with(".tar.zstd")
+        {
+            return Some(Self::TarZst);
+        }
+        if base_name.ends_with(".tar.xz") || base_name.ends_with(".txz") {
+            return Some(Self::TarXz);
+        }
+        if base_name.ends_with(".tar.bz2")
+            || base_name.ends_with(".tbz2")
+            || base_name.ends_with(".tbz")
+        {
+            return Some(Self::TarBz2);
+        }
+
+        let ext = Path::new(base_name)
+            .extension()?
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        match ext.as_str() {
+            "zip" | "jar" | "war" | "apk" | "epub" | "docx" | "xlsx" | "pptx" | "cbz" => {
+                Some(Self::Zip)
+            }
+            "7z" => Some(Self::SevenZ),
+            "tar" => Some(Self::Tar),
+            "gz" | "gzip" => Some(Self::Gz),
+            "zst" | "zstd" => Some(Self::Zst),
+            "xz" => Some(Self::Xz),
+            "bz2" | "bzip2" => Some(Self::Bz2),
+            "rar" | "cbr" => Some(Self::Rar),
+            "iso" => Some(Self::Iso),
+            "cab" => Some(Self::Cab),
+            "wim" | "esd" | "swm" => Some(Self::Wim),
+            "dmg" => Some(Self::Dmg),
+            "ar" | "a" | "lib" => Some(Self::Ar),
+            "deb" => Some(Self::Deb),
+            "rpm" => Some(Self::Rpm),
+            "cpio" => Some(Self::Cpio),
+            "lzh" | "lha" => Some(Self::Lzh),
+            "lz4" => Some(Self::Lz4),
+            "vhd" => Some(Self::Vhd),
+            "vhdx" => Some(Self::Vhdx),
+            _ => None,
+        }
+    }
+
+    pub fn from_magic(header: &[u8]) -> Option<Self> {
+        if header.len() >= 4 && &header[0..4] == b"PK\x03\x04"
+            || header.len() >= 4 && &header[0..4] == b"PK\x05\x06"
+        {
+            return Some(Self::Zip);
+        }
+        if header.len() >= 6 && &header[0..6] == b"7z\xBC\xAF\x27\x1C" {
+            return Some(Self::SevenZ);
+        }
+        if header.len() >= 7 && &header[0..7] == b"Rar!\x1A\x07\x00"
+            || header.len() >= 8 && &header[0..8] == b"Rar!\x1A\x07\x01\x00"
+        {
+            return Some(Self::Rar);
+        }
+        if header.len() >= 4 && &header[0..4] == b"\x28\xB5\x2F\xFD" {
+            return Some(Self::Zst);
+        }
+        if header.len() >= 2 && header[0] == 0x1F && header[1] == 0x8B {
+            return Some(Self::Gz);
+        }
+        if header.len() >= 6 && &header[0..6] == b"\xFD7zXZ\x00" {
+            return Some(Self::Xz);
+        }
+        if header.len() >= 3 && &header[0..3] == b"BZh" {
+            return Some(Self::Bz2);
+        }
+        if header.len() >= 4 && &header[0..4] == b"\x04\x22\x4D\x18" {
+            return Some(Self::Lz4);
+        }
+        if header.len() >= 4 && &header[0..4] == b"MSCF" {
+            return Some(Self::Cab);
+        }
+        if header.len() >= 8 && &header[0..8] == b"MSWIM\0\0\0" {
+            return Some(Self::Wim);
+        }
+        if header.len() >= 8 && &header[0..8] == b"!<arch>\n" {
+            return Some(Self::Ar);
+        }
+        if header.len() >= 4 && &header[0..4] == b"\xED\xAB\xEE\xDB" {
+            return Some(Self::Rpm);
+        }
+        if header.len() >= 6 && (&header[0..6] == b"070701" || &header[0..6] == b"070702" || &header[0..6] == b"070707") {
+            return Some(Self::Cpio);
+        }
+        if header.len() >= 8 && &header[0..8] == b"vhdxfile" {
+            return Some(Self::Vhdx);
+        }
+        if header.len() >= 265 && &header[257..262] == b"ustar" {
+            return Some(Self::Tar);
+        }
+        if header.len() >= 7 && &header[2..5] == b"-lh" {
+            return Some(Self::Lzh);
+        }
+        None
+    }
+
+    pub fn is_writable(&self) -> bool {
+        matches!(
+            self,
+            Self::Zip
+                | Self::SevenZ
+                | Self::Tar
+                | Self::TarGz
+                | Self::TarZst
+                | Self::TarXz
+                | Self::TarBz2
+                | Self::Gz
+                | Self::Zst
+                | Self::Xz
+                | Self::Bz2
+        )
+    }
+
+    pub fn is_streaming_compound(&self) -> bool {
+        matches!(self, Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2)
+    }
+
+    pub fn supports_encryption(&self) -> bool {
+        matches!(self, Self::Zip | Self::SevenZ)
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Zip => "ZIP",
+            Self::SevenZ => "7-Zip (.7z)",
+            Self::Tar => "TAR",
+            Self::TarGz => "TAR+GZip (.tar.gz)",
+            Self::TarZst => "TAR+Zstd (.tar.zst)",
+            Self::TarXz => "TAR+XZ (.tar.xz)",
+            Self::TarBz2 => "TAR+BZip2 (.tar.bz2)",
+            Self::Gz => "GZip (.gz)",
+            Self::Zst => "Zstd (.zst)",
+            Self::Xz => "XZ (.xz)",
+            Self::Bz2 => "BZip2 (.bz2)",
+            Self::Rar => "RAR (Read-Only)",
+            Self::Iso => "ISO 9660 Image (Read-Only)",
+            Self::Cab => "Microsoft CAB (Read-Only)",
+            Self::Wim => "Windows WIM Image (Read-Only)",
+            Self::Dmg => "Apple DMG Image (Read-Only)",
+            Self::Ar => "Unix AR (Read-Only)",
+            Self::Deb => "Debian Package (.deb) (Read-Only)",
+            Self::Rpm => "RPM Package (.rpm) (Read-Only)",
+            Self::Cpio => "CPIO Archive (Read-Only)",
+            Self::Lzh => "LZH / LHA (Read-Only)",
+            Self::Lz4 => "LZ4 Frame (Read-Only)",
+            Self::Vhd => "VHD Disk Image (Read-Only)",
+            Self::Vhdx => "VHDX Disk Image (Read-Only)",
+        }
+    }
+
+    pub fn all_formats() -> &'static [ArchiveFormat] {
+        &[
+            Self::Zip,
+            Self::SevenZ,
+            Self::Tar,
+            Self::TarGz,
+            Self::TarZst,
+            Self::TarXz,
+            Self::TarBz2,
+            Self::Gz,
+            Self::Zst,
+            Self::Xz,
+            Self::Bz2,
+            Self::Rar,
+            Self::Iso,
+            Self::Cab,
+            Self::Wim,
+            Self::Dmg,
+            Self::Ar,
+            Self::Deb,
+            Self::Rpm,
+            Self::Cpio,
+            Self::Lzh,
+            Self::Lz4,
+            Self::Vhd,
+            Self::Vhdx,
+        ]
+    }
+}
+
+fn strip_volume_suffix(name: &str) -> &str {
+    // e.g. archive.zip.001 -> archive.zip
+    if let Some(dot) = name.rfind('.') {
+        let suffix = &name[dot + 1..];
+        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return &name[..dot];
+        }
+    }
+    name
+}
+
+/// Metadata for a single entry inside an archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    pub index: usize,
+    pub path: String,
+    #[serde(skip)]
+    pub raw_name: Vec<u8>,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub modified: Option<String>,
+    pub crc32: Option<u32>,
+    pub encrypted: bool,
+    pub method: String,
+    pub comment: Option<String>,
+}
+
+/// Summary metadata for an opened archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveInfo {
+    pub path: PathBuf,
+    pub format: ArchiveFormat,
+    pub archive_size: u64,
+    pub entry_count: usize,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub has_encrypted_entries: bool,
+    pub comment: Option<String>,
+    pub detected_encoding: String,
+    pub is_split: bool,
+    pub volume_count: usize,
+    pub has_recovery_record: bool,
+}
+
+/// Compression presets (PRD Section 4.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompressionPreset {
+    /// Zstd Lv 1-3 (maximum speed)
+    Fast,
+    /// Zstd Lv 9-12 / Deflate Lv 6 (default)
+    #[default]
+    Balanced,
+    /// 7z LZMA2 Ultra + Solid type clustering (maximum compression ratio)
+    Ultra,
+    /// Fully customizable parameters
+    Custom,
+}
+
+/// Compression codec choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodecChoice {
+    #[default]
+    Auto,
+    Store,
+    Deflate,
+    Zstd,
+    Lzma2,
+    Lzma,
+    BZip2,
+    Ppmd,
+}
+
+/// Fault tolerance policy during extraction or repair (PRD Section 4.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FaultPolicy {
+    /// Fail immediately on any corrupt entry or header.
+    #[default]
+    Strict,
+    /// Skip corrupt entries and continue extracting healthy entries.
+    SkipCorrupt,
+    /// Attempt raw header scavenging and partial block salvage on damaged archives.
+    BestEffortRecover,
+}
+
+/// Options controlling archive creation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressOptions {
+    pub format: Option<ArchiveFormat>,
+    pub preset: CompressionPreset,
+    pub codec: CodecChoice,
+    /// Compression level (codec-dependent; `None` uses preset default).
+    pub level: Option<i32>,
+    /// Dictionary size in MB for LZMA2 / Custom mode.
+    pub dict_size_mb: Option<u32>,
+    /// Block size in MB for chunked compression.
+    pub block_size_mb: Option<u32>,
+    /// Enable Smart Store (auto-store incompressible media/archives).
+    pub smart_store: bool,
+    /// Enable type-clustered solid sorting (especially effective for `.7z`).
+    pub solid_type_cluster: bool,
+    /// Optional AES-256 encryption password.
+    pub password: Option<String>,
+    /// Encrypt archive header/filenames (`.7z`).
+    pub encrypt_headers: bool,
+    /// Optional archive comment (`.zip`).
+    pub comment: Option<String>,
+    /// Optional split volume size in bytes (e.g. 100MB, 500MB, 4GB).
+    pub split_volume_size: Option<u64>,
+    /// Optional Reed-Solomon recovery record redundancy percentage (1..=50).
+    pub recovery_percent: Option<u8>,
+    /// Worker thread count (`None` = auto based on core_mode).
+    pub threads: Option<usize>,
+    /// P/E hybrid core scheduling mode.
+    pub core_mode: CoreMode,
+}
+
+impl Default for CompressOptions {
+    fn default() -> Self {
+        Self {
+            format: None,
+            preset: CompressionPreset::Balanced,
+            codec: CodecChoice::Auto,
+            level: None,
+            dict_size_mb: None,
+            block_size_mb: None,
+            smart_store: true,
+            solid_type_cluster: true,
+            password: None,
+            encrypt_headers: false,
+            comment: None,
+            split_volume_size: None,
+            recovery_percent: None,
+            threads: None,
+            core_mode: CoreMode::All,
+        }
+    }
+}
+
+/// Options controlling archive extraction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractOptions {
+    /// Smart Extract: single root -> extract directly; multiple loose entries -> create subfolder.
+    pub smart_extract: bool,
+    /// Overwrite existing files.
+    pub overwrite: bool,
+    /// Optional explicit password.
+    pub password: Option<String>,
+    /// Automatically try passwords from local Windows DPAPI Password Vault.
+    pub use_password_vault: bool,
+    /// Filename encoding override (`Auto` uses `chardetng`).
+    pub encoding: EncodingChoice,
+    /// Fault tolerance policy for damaged archives.
+    pub fault_policy: FaultPolicy,
+    /// Security policy (Zip Slip, Zip Bomb, symlink escape).
+    pub security: SecurityPolicy,
+    /// Optional subset of entry paths to extract (empty = extract all).
+    pub selected_entries: Vec<String>,
+    /// Worker thread count (`None` = auto).
+    pub threads: Option<usize>,
+    /// P/E hybrid core scheduling mode.
+    pub core_mode: CoreMode,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self {
+            smart_extract: false,
+            overwrite: true,
+            password: None,
+            use_password_vault: true,
+            encoding: EncodingChoice::Auto,
+            fault_policy: FaultPolicy::Strict,
+            security: SecurityPolicy::default(),
+            selected_entries: Vec::new(),
+            threads: None,
+            core_mode: CoreMode::All,
+        }
+    }
+}
+
+/// Structured progress event emitted during operations (consumed by GUI & CLI `--json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub stage: String,
+    pub current_item: String,
+    pub processed_entries: usize,
+    pub total_entries: usize,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: f64,
+    pub percent: f32,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
+
+/// Thread-safe cooperative cancellation token.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    pub fn check(&self) -> crate::HyperResult<()> {
+        if self.is_cancelled() {
+            Err(crate::HyperError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Report returned after extraction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractReport {
+    pub output_dir: PathBuf,
+    pub extracted_files: usize,
+    pub extracted_dirs: usize,
+    pub total_bytes: u64,
+    pub skipped_corrupt: Vec<CorruptEntryReport>,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+    pub smart_subfolder_created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorruptEntryReport {
+    pub entry_path: String,
+    pub reason: String,
+    pub offset: Option<u64>,
+}
+
+/// Report returned after archive integrity test (`hzip t`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestReport {
+    pub archive_path: PathBuf,
+    pub format: ArchiveFormat,
+    pub ok: bool,
+    pub checked_entries: usize,
+    pub corrupted_entries: Vec<CorruptEntryReport>,
+    pub security_alerts: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Report returned after archive repair/salvage (`hzip repair`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairReport {
+    pub source_archive: PathBuf,
+    pub output_path: PathBuf,
+    pub recovered_entries: usize,
+    pub corrupted_entries: Vec<CorruptEntryReport>,
+    pub total_recovered_bytes: u64,
+    pub used_recovery_record: bool,
+    pub elapsed_ms: u64,
+}

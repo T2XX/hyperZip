@@ -1,0 +1,22 @@
+# Rust build outputs
+/target/
+/fuzz/target/
+**/*.rs.bk
+*.pdb
+
+# Standalone release packaging output
+/dist/
+
+# Portable runtime flag & local config/vault
+portable.flag
+hyperzip.toml
+vault.dpapi
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

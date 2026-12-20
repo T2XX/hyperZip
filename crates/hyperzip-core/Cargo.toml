@@ -1,0 +1,51 @@
+[package]
+name = "hyperzip-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HyperZip V2.0 core compression, extraction, pipeline, recovery, encoding, and security engine"
+
+[dependencies]
+hyperzip-win.workspace = true
+zip.workspace = true
+sevenz-rust2.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+xz2.workspace = true
+bzip2.workspace = true
+lz4_flex.workspace = true
+cab.workspace = true
+ar.workspace = true
+delharc.workspace = true
+unrar.workspace = true
+
+rayon.workspace = true
+crossbeam-channel.workspace = true
+memmap2.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+reed-solomon-erasure.workspace = true
+chardetng.workspace = true
+encoding_rs.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+walkdir.workspace = true
+regex.workspace = true
+chrono.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+dirs.workspace = true
+tempfile.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "engine_bench"
+harness = false

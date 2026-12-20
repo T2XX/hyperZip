@@ -1,0 +1,30 @@
+[package]
+name = "hyperzip-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HyperZip V2.0 native GPU-accelerated Windows desktop application"
+
+[[bin]]
+name = "hyperzip"
+path = "src/main.rs"
+
+[dependencies]
+hyperzip-core.workspace = true
+hyperzip-win.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+syntect.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+rayon.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

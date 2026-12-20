@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX v4 MSI silent deployment template for HyperZip V2.0 (PRD Section 4.5) -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="HyperZip V2.0"
+           Manufacturer="HyperZip Contributors"
+           Version="2.0.0.0"
+           UpgradeCode="8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D99"
+           Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of HyperZip is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="HyperZip">
+        <Component Id="MainBinaries" Guid="8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1DA0">
+          <File Id="HyperZipGuiExe" Source="..\target\release\hyperzip.exe" KeyPath="yes" />
+          <File Id="HyperZipCliExe" Source="..\target\release\hzip.exe" />
+          <File Id="HyperZipShellDll" Source="..\target\release\hyperzip_shell.dll" />
+          <Environment Id="AddToUserPath" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Complete" Level="1">
+      <ComponentRef Id="MainBinaries" />
+    </Feature>
+  </Package>
+</Wix>
