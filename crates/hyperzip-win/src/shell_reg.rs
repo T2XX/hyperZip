@@ -125,10 +125,14 @@ mod win_reg {
         label: &str,
         icon: &str,
         command: &str,
+        applies_to: Option<&str>,
     ) -> WinResult<()> {
         let verb_key = format!("{parent_shell}\\{key_name}");
         set_reg_sz(&verb_key, Some("MUIVerb"), label)?;
         set_reg_sz(&verb_key, Some("Icon"), icon)?;
+        if let Some(aqs) = applies_to {
+            set_reg_sz(&verb_key, Some("AppliesTo"), aqs)?;
+        }
         set_reg_sz(&format!("{verb_key}\\command"), None, command)?;
         Ok(())
     }
@@ -141,9 +145,10 @@ mod win_reg {
         let gui = gui_exe.to_string_lossy();
         let icon_val = format!("{gui},0");
 
-        // Clean any stale previous subkeys first so old verbs never linger
+        // Clean any stale previous subkeys first so old verbs never linger or duplicate
         delete_tree("Software\\Classes\\*\\shell\\HyperZip");
         delete_tree("Software\\Classes\\Directory\\shell\\HyperZip");
+        delete_tree("Software\\Classes\\AllFilesystemObjects\\shell\\HyperZip");
 
         // 1. Register COM InprocServer32 for Win11 IExplorerCommand shell DLL if present
         if let Some(dll) = shell_dll {
@@ -154,97 +159,80 @@ mod win_reg {
             set_reg_sz(&inproc, Some("ThreadingModel"), "Apartment")?;
         }
 
-        // 2a. Cascading context menu for Files (`*`)
-        let file_base = "Software\\Classes\\*\\shell\\HyperZip";
-        set_reg_sz(file_base, Some("MUIVerb"), "HyperZip")?;
-        set_reg_sz(file_base, Some("SubCommands"), "")?;
-        set_reg_sz(file_base, Some("Icon"), &icon_val)?;
+        // 2. Unified cascading context menu on `AllFilesystemObjects` so single files,
+        //    multiple files, folders, and mixed file+folder selections all work seamlessly!
+        //    File-only verbs use `AppliesTo = System.ItemType:<>"Directory"` to stay hidden on folders.
+        let base = "Software\\Classes\\AllFilesystemObjects\\shell\\HyperZip";
+        set_reg_sz(base, Some("MUIVerb"), "HyperZip")?;
+        set_reg_sz(base, Some("SubCommands"), "")?;
+        set_reg_sz(base, Some("Icon"), &icon_val)?;
 
-        let file_sub = format!("{file_base}\\shell");
+        let sub = format!("{base}\\shell");
+        let files_only = Some("System.ItemType:<>\"Directory\"");
+
         add_sub_verb(
-            &file_sub,
+            &sub,
             "01_smart_extract",
             "智能解压到此处 (Smart Extract)",
             &icon_val,
             &format!("\"{gui}\" --smart-extract \"%1\""),
+            files_only,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "02_extract_here",
             "解压到当前文件夹",
             &icon_val,
             &format!("\"{gui}\" --extract-here \"%1\""),
+            files_only,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "03_extract_to",
             "解压到指定文件夹...",
             &icon_val,
             &format!("\"{gui}\" --extract-to \"%1\""),
+            files_only,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "04_add_zip",
             "快速压缩为 .zip (Smart Store)",
             &icon_val,
             &format!("\"{gui}\" --add-zip \"%1\""),
+            None,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "05_add_7z",
             "极限压缩为 .7z (Ultra)",
             &icon_val,
             &format!("\"{gui}\" --add-7z \"%1\""),
+            None,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "06_add_custom",
             "添加到压缩包... (自定义/加密/分卷)",
             &icon_val,
             &format!("\"{gui}\" --add-dialog \"%1\""),
+            None,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "07_hash",
             "校验哈希 (BLAKE3 / SHA-256 / CRC32)",
             &icon_val,
             &format!("\"{gui}\" --hash \"%1\""),
+            files_only,
         )?;
         add_sub_verb(
-            &file_sub,
+            &sub,
             "08_open_gui",
             "用 HyperZip 打开",
             &icon_val,
             &format!("\"{gui}\" \"%1\""),
-        )?;
-
-        // 2b. Cascading context menu for Directories (`Directory`)
-        let dir_base = "Software\\Classes\\Directory\\shell\\HyperZip";
-        set_reg_sz(dir_base, Some("MUIVerb"), "HyperZip")?;
-        set_reg_sz(dir_base, Some("SubCommands"), "")?;
-        set_reg_sz(dir_base, Some("Icon"), &icon_val)?;
-
-        let dir_sub = format!("{dir_base}\\shell");
-        add_sub_verb(
-            &dir_sub,
-            "01_add_zip",
-            "快速压缩为 .zip (Smart Store)",
-            &icon_val,
-            &format!("\"{gui}\" --add-zip \"%1\""),
-        )?;
-        add_sub_verb(
-            &dir_sub,
-            "02_add_7z",
-            "极限压缩为 .7z (Ultra)",
-            &icon_val,
-            &format!("\"{gui}\" --add-7z \"%1\""),
-        )?;
-        add_sub_verb(
-            &dir_sub,
-            "03_add_custom",
-            "添加到压缩包... (自定义/加密/分卷)",
-            &icon_val,
-            &format!("\"{gui}\" --add-dialog \"%1\""),
+            files_only,
         )?;
 
         // 3. ProgID & optional file associations
@@ -283,6 +271,7 @@ mod win_reg {
         ));
         delete_tree("Software\\Classes\\*\\shell\\HyperZip");
         delete_tree("Software\\Classes\\Directory\\shell\\HyperZip");
+        delete_tree("Software\\Classes\\AllFilesystemObjects\\shell\\HyperZip");
         delete_tree("Software\\Classes\\HyperZip.Archive");
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);

@@ -13,6 +13,7 @@ pub mod cpu;
 pub mod dpapi;
 pub mod drag_drop;
 pub mod fs_io;
+pub mod shell_batch;
 pub mod shell_reg;
 pub mod taskbar;
 pub mod theme;

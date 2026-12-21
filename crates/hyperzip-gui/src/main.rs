@@ -1,6 +1,8 @@
 //! HyperZip V2.0 Native GPU-Accelerated Desktop Application entry point.
 //! Standalone single-file Windows GUI executable (no console window, embedded icon)
-//! with full native Windows Explorer right-click context menu action handling.
+//! with full native Windows Explorer right-click context menu action handling,
+//! including cross-process multi-select coalescing so multiple selected files/folders
+//! compress together into a single archive.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
@@ -9,6 +11,7 @@ mod fonts;
 mod preview;
 
 use app::{HyperZipApp, LaunchAction};
+use hyperzip_win::shell_batch::coalesce_shell_batch;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -26,6 +29,17 @@ fn sanitize_arg_path(raw: &str) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     }
+}
+
+/// Collect one or more trailing non-flag path arguments starting at `args[start..]`.
+fn collect_path_args(args: &[String], start: usize) -> (Vec<PathBuf>, usize) {
+    let mut paths = Vec::new();
+    let mut idx = start;
+    while idx < args.len() && !args[idx].starts_with('-') {
+        paths.push(sanitize_arg_path(&args[idx]));
+        idx += 1;
+    }
+    (paths, idx)
 }
 
 fn parse_launch_action() -> LaunchAction {
@@ -71,28 +85,25 @@ fn parse_launch_action() -> LaunchAction {
                 }
             }
             "--add-zip" => {
-                if let Some(p) = args.get(i + 1) {
-                    action = LaunchAction::QuickAddZip(sanitize_arg_path(p));
-                    i += 2;
-                } else {
-                    i += 1;
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::QuickAddZip(paths);
                 }
+                i = next;
             }
             "--add-7z" => {
-                if let Some(p) = args.get(i + 1) {
-                    action = LaunchAction::QuickAdd7z(sanitize_arg_path(p));
-                    i += 2;
-                } else {
-                    i += 1;
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::QuickAdd7z(paths);
                 }
+                i = next;
             }
             "--add-dialog" => {
-                if let Some(p) = args.get(i + 1) {
-                    action = LaunchAction::AddDialog(sanitize_arg_path(p));
-                    i += 2;
-                } else {
-                    i += 1;
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::AddDialog(paths);
                 }
+                i = next;
             }
             "--hash" => {
                 if let Some(p) = args.get(i + 1) {
@@ -119,7 +130,7 @@ fn main() -> eframe::Result<()> {
     let launch_instant = Instant::now();
     let mut launch_action = parse_launch_action();
 
-    // Headless shell registration helper (zero window flash)
+    // Headless shell registration helper & cross-process multi-select batch coalescing
     match launch_action {
         LaunchAction::RegisterShellSilent => {
             if let Ok(exe) = std::env::current_exe() {
@@ -137,6 +148,18 @@ fn main() -> eframe::Result<()> {
             let _ = hyperzip_win::shell_reg::unregister_shell_integration();
             return Ok(());
         }
+        LaunchAction::QuickAddZip(paths) => match coalesce_shell_batch("add_zip", paths) {
+            Some(merged) => launch_action = LaunchAction::QuickAddZip(merged),
+            None => return Ok(()), // Sibling process joined Leader's batch; exit silently
+        },
+        LaunchAction::QuickAdd7z(paths) => match coalesce_shell_batch("add_7z", paths) {
+            Some(merged) => launch_action = LaunchAction::QuickAdd7z(merged),
+            None => return Ok(()),
+        },
+        LaunchAction::AddDialog(paths) => match coalesce_shell_batch("add_dialog", paths) {
+            Some(merged) => launch_action = LaunchAction::AddDialog(merged),
+            None => return Ok(()),
+        },
         LaunchAction::ExtractTo(archive) => {
             let mut dlg = rfd::FileDialog::new().set_title("HyperZip — 选择解压目标文件夹");
             if let Some(parent) = archive.parent() {

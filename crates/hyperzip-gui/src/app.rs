@@ -44,9 +44,9 @@ pub enum LaunchAction {
     ExtractHere(PathBuf),
     ExtractTo(PathBuf),
     ExtractToDest { archive: PathBuf, dest: PathBuf },
-    QuickAddZip(PathBuf),
-    QuickAdd7z(PathBuf),
-    AddDialog(PathBuf),
+    QuickAddZip(Vec<PathBuf>),
+    QuickAdd7z(Vec<PathBuf>),
+    AddDialog(Vec<PathBuf>),
     HashFile(PathBuf),
     OpenPath(PathBuf),
 }
@@ -62,7 +62,7 @@ enum QuickTaskKind {
 
 struct QuickTaskState {
     title: String,
-    source_path: PathBuf,
+    source_paths: Vec<PathBuf>,
     dest_path: PathBuf,
     kind: QuickTaskKind,
     result_path: Option<PathBuf>,
@@ -287,7 +287,7 @@ impl HyperZipApp {
                 self.current_path = Some(archive.clone());
                 self.quick_task = Some(QuickTaskState {
                     title: "✨ 智能解压 (Smart Extract)".to_string(),
-                    source_path: archive.clone(),
+                    source_paths: vec![archive.clone()],
                     dest_path: dest.clone(),
                     kind: QuickTaskKind::SmartExtract,
                     result_path: None,
@@ -308,7 +308,7 @@ impl HyperZipApp {
                 self.current_path = Some(archive.clone());
                 self.quick_task = Some(QuickTaskState {
                     title: "📤 解压到当前文件夹".to_string(),
-                    source_path: archive.clone(),
+                    source_paths: vec![archive.clone()],
                     dest_path: dest.clone(),
                     kind: QuickTaskKind::ExtractHere,
                     result_path: None,
@@ -324,7 +324,7 @@ impl HyperZipApp {
                 self.current_path = Some(archive.clone());
                 self.quick_task = Some(QuickTaskState {
                     title: "📤 解压到指定文件夹".to_string(),
-                    source_path: archive.clone(),
+                    source_paths: vec![archive.clone()],
                     dest_path: dest.clone(),
                     kind: QuickTaskKind::ExtractToDest,
                     result_path: None,
@@ -340,11 +340,19 @@ impl HyperZipApp {
                 self.open_archive(archive);
             }
 
-            LaunchAction::QuickAddZip(source) => {
-                let out = compute_unique_archive_path(&source, "zip");
+            LaunchAction::QuickAddZip(sources) => {
+                if sources.is_empty() {
+                    return;
+                }
+                let out = compute_unique_archive_path_for_many(&sources, "zip");
+                let title = if sources.len() > 1 {
+                    format!("📦 快速合并压缩 {} 项为 .zip (Smart Store)", sources.len())
+                } else {
+                    "📦 快速压缩为 .zip (Smart Store)".to_string()
+                };
                 self.quick_task = Some(QuickTaskState {
-                    title: "📦 快速压缩为 .zip (Smart Store)".to_string(),
-                    source_path: source.clone(),
+                    title,
+                    source_paths: sources.clone(),
                     dest_path: out.clone(),
                     kind: QuickTaskKind::QuickAddZip,
                     result_path: None,
@@ -360,14 +368,22 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_with(out, vec![source], opts);
+                self.run_compress_with(out, sources, opts);
             }
 
-            LaunchAction::QuickAdd7z(source) => {
-                let out = compute_unique_archive_path(&source, "7z");
+            LaunchAction::QuickAdd7z(sources) => {
+                if sources.is_empty() {
+                    return;
+                }
+                let out = compute_unique_archive_path_for_many(&sources, "7z");
+                let title = if sources.len() > 1 {
+                    format!("🗜 极限合并压缩 {} 项为 .7z (Ultra)", sources.len())
+                } else {
+                    "🗜 极限压缩为 .7z (Ultra)".to_string()
+                };
                 self.quick_task = Some(QuickTaskState {
-                    title: "🗜 极限压缩为 .7z (Ultra)".to_string(),
-                    source_path: source.clone(),
+                    title,
+                    source_paths: sources.clone(),
                     dest_path: out.clone(),
                     kind: QuickTaskKind::QuickAdd7z,
                     result_path: None,
@@ -383,12 +399,15 @@ impl HyperZipApp {
                     core_mode: self.config.default_core_mode,
                     ..Default::default()
                 };
-                self.run_compress_with(out, vec![source], opts);
+                self.run_compress_with(out, sources, opts);
             }
 
-            LaunchAction::AddDialog(source) => {
-                let out = compute_unique_archive_path(&source, "zip");
-                self.comp_inputs = vec![source];
+            LaunchAction::AddDialog(sources) => {
+                if sources.is_empty() {
+                    return;
+                }
+                let out = compute_unique_archive_path_for_many(&sources, "zip");
+                self.comp_inputs = sources;
                 self.comp_output = out.to_string_lossy().into_owned();
                 self.dialog = ActiveDialog::Compress;
             }
@@ -1052,10 +1071,10 @@ impl HyperZipApp {
         if dropped.len() == 1 && hyperzip_core::ArchiveFormat::detect(&dropped[0]).is_some() {
             self.open_archive(dropped[0].clone());
         } else {
+            self.comp_output = compute_unique_archive_path_for_many(&dropped, "zip")
+                .to_string_lossy()
+                .into_owned();
             self.comp_inputs = dropped;
-            if let Some(first) = self.comp_inputs.first() {
-                self.comp_output = format!("{}.zip", first.display());
-            }
             self.dialog = ActiveDialog::Compress;
         }
     }
@@ -1516,7 +1535,31 @@ impl HyperZipApp {
             });
             ui.separator();
 
-            ui.label(format!("源路径: {}", qt.source_path.display()));
+            if qt.source_paths.len() == 1 {
+                ui.label(format!("源路径: {}", qt.source_paths[0].display()));
+            } else {
+                let preview_names: Vec<String> = qt
+                    .source_paths
+                    .iter()
+                    .take(4)
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect();
+                let suffix = if qt.source_paths.len() > 4 {
+                    format!(" 等 {} 项", qt.source_paths.len())
+                } else {
+                    String::new()
+                };
+                ui.label(format!(
+                    "源文件 ({} 项): {}{}",
+                    qt.source_paths.len(),
+                    preview_names.join("、"),
+                    suffix
+                ));
+            }
             ui.label(format!("目标路径: {}", qt.dest_path.display()));
             ui.add_space(8.0);
 
@@ -1627,15 +1670,19 @@ impl HyperZipApp {
                 qt.password_needed = false;
                 qt.completed_at = None;
                 qt.auto_close = true;
-                let src = qt.source_path.clone();
+                let srcs = qt.source_paths.clone();
                 let dst = qt.dest_path.clone();
                 let kind = qt.kind;
                 match kind {
                     QuickTaskKind::SmartExtract => {
-                        self.run_extract_for(src, dst, true, Vec::new());
+                        if let Some(src) = srcs.into_iter().next() {
+                            self.run_extract_for(src, dst, true, Vec::new());
+                        }
                     }
                     QuickTaskKind::ExtractHere | QuickTaskKind::ExtractToDest => {
-                        self.run_extract_for(src, dst, false, Vec::new());
+                        if let Some(src) = srcs.into_iter().next() {
+                            self.run_extract_for(src, dst, false, Vec::new());
+                        }
                     }
                     QuickTaskKind::QuickAddZip => {
                         let opts = CompressOptions {
@@ -1645,7 +1692,7 @@ impl HyperZipApp {
                             core_mode: self.config.default_core_mode,
                             ..Default::default()
                         };
-                        self.run_compress_with(dst, vec![src], opts);
+                        self.run_compress_with(dst, srcs, opts);
                     }
                     QuickTaskKind::QuickAdd7z => {
                         let opts = CompressOptions {
@@ -1655,7 +1702,7 @@ impl HyperZipApp {
                             core_mode: self.config.default_core_mode,
                             ..Default::default()
                         };
-                        self.run_compress_with(dst, vec![src], opts);
+                        self.run_compress_with(dst, srcs, opts);
                     }
                 }
             }
@@ -1665,7 +1712,7 @@ impl HyperZipApp {
             let open_candidate = self.quick_task.as_ref().and_then(|qt| match qt.kind {
                 QuickTaskKind::SmartExtract
                 | QuickTaskKind::ExtractHere
-                | QuickTaskKind::ExtractToDest => Some(qt.source_path.clone()),
+                | QuickTaskKind::ExtractToDest => qt.source_paths.first().cloned(),
                 QuickTaskKind::QuickAddZip | QuickTaskKind::QuickAdd7z => qt.result_path.clone(),
             });
             self.quick_task = None;
@@ -2310,6 +2357,42 @@ impl HyperZipApp {
             self.dialog = ActiveDialog::None;
         }
     }
+}
+
+fn compute_unique_archive_path_for_many(sources: &[PathBuf], ext: &str) -> PathBuf {
+    if sources.len() <= 1 {
+        if let Some(first) = sources.first() {
+            return compute_unique_archive_path(first, ext);
+        }
+        return PathBuf::from(format!("archive.{ext}"));
+    }
+
+    // For multi-select: place the combined archive in the first item's parent directory
+    // and name it after the parent folder (like WinRAR / 7-Zip / Bandizip).
+    let parent = sources[0]
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let base = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("archive");
+
+    let collides = |candidate: &Path| sources.iter().any(|s| s == candidate) || candidate.exists();
+
+    let first = parent.join(format!("{base}.{ext}"));
+    if !collides(&first) {
+        return first;
+    }
+    for n in 1..1000u32 {
+        let candidate = parent.join(format!("{base} ({n}).{ext}"));
+        if !collides(&candidate) {
+            return candidate;
+        }
+    }
+    parent.join(format!("{base}_archive.{ext}"))
 }
 
 fn compute_unique_archive_path(source: &Path, ext: &str) -> PathBuf {

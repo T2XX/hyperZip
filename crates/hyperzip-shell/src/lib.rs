@@ -109,13 +109,34 @@ enum SubAction {
 }
 
 impl SubAction {
-    fn title(&self, first_stem: Option<&str>) -> String {
-        let stem = first_stem.unwrap_or("archive");
+    fn title(&self, paths: &[PathBuf]) -> String {
+        let label_name = if paths.len() > 1 {
+            paths
+                .first()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("archive")
+        } else {
+            paths
+                .first()
+                .and_then(|p| {
+                    if p.is_dir() {
+                        p.file_name()
+                    } else {
+                        p.file_stem().or_else(|| p.file_name())
+                    }
+                })
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("archive")
+        };
         match self {
             Self::SmartExtract => "智能解压到此处 (Smart Extract)".to_string(),
             Self::ExtractHere => "解压到当前文件夹".to_string(),
-            Self::AddZip => format!("添加到 \"{stem}.zip\""),
-            Self::Add7z => format!("添加到 \"{stem}.7z\" (极限压缩)"),
+            Self::AddZip => format!("添加到 \"{label_name}.zip\""),
+            Self::Add7z => format!("添加到 \"{label_name}.7z\" (极限压缩)"),
             Self::VerifyHash => "校验哈希 (BLAKE3 / SHA-256)".to_string(),
             Self::OpenGui => "用 HyperZip 打开".to_string(),
         }
@@ -151,10 +172,20 @@ impl SubAction {
                 }
             }
             Self::AddZip => {
-                let _ = Command::new(&gui).arg("--add-zip").arg(&paths[0]).spawn();
+                let mut cmd = Command::new(&gui);
+                cmd.arg("--add-zip");
+                for p in paths {
+                    cmd.arg(p);
+                }
+                let _ = cmd.spawn();
             }
             Self::Add7z => {
-                let _ = Command::new(&gui).arg("--add-7z").arg(&paths[0]).spawn();
+                let mut cmd = Command::new(&gui);
+                cmd.arg("--add-7z");
+                for p in paths {
+                    cmd.arg(p);
+                }
+                let _ = cmd.spawn();
             }
             Self::VerifyHash => {
                 let _ = Command::new(&gui).arg("--hash").arg(&paths[0]).spawn();
@@ -174,11 +205,7 @@ struct HyperZipLeafCommand {
 impl IExplorerCommand_Impl for HyperZipLeafCommand_Impl {
     fn GetTitle(&self, psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
         let paths = extract_selected_paths(psiitemarray);
-        let stem = paths
-            .first()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str());
-        alloc_co_pwstr(&self.action.title(stem))
+        alloc_co_pwstr(&self.action.title(&paths))
     }
 
     fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
