@@ -1,20 +1,21 @@
-//! `hzip` — High-performance CLI for HyperZip V2.0 (PRD Section 4.6).
+//! `hzip` — High-performance CLI for HyperZip  (PRD Section 4.6).
 //!
 //! Modern `ouch`-inspired ergonomics (`hzip a`, `hzip x`, `hzip l`, `hzip t`, `hzip d`,
-//! `hzip hash`, `hzip recover`, `hzip repair`, `hzip split`, `hzip join`, `hzip vault`,
+//! `hzip hash`, `hzip par2`, `hzip repair`, `hzip split`, `hzip join`, `hzip vault`,
 //! `hzip shell`, `hzip info`, `hzip bench`) with `--threads`, `--core-mode`, `--smart-store`,
 //! and `--json` NDJSON streaming progress for seamless external automation.
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use hyperzip_core::config::{config_path, is_portable_mode, HyperConfig};
+use hyperzip_core::diff::{build_incremental_patch, diff_archives, DiffOptions};
 use hyperzip_core::encoding::EncodingChoice;
 use hyperzip_core::hash::{self, HashAlgorithm};
-use hyperzip_core::recovery;
+use hyperzip_core::par2::{self, Par2CreateOptions};
 use hyperzip_core::split::{self, VolumePreset};
 use hyperzip_core::types::{
     ArchiveFormat, CancelToken, CodecChoice, CompressOptions, CompressionPreset, ExtractOptions,
-    FaultPolicy, ProgressCallback, ProgressEvent,
+    FaultPolicy, OverwritePolicy, ProgressCallback, ProgressEvent,
 };
 use hyperzip_core::vault::PasswordVault;
 use hyperzip_core::HyperEngine;
@@ -28,7 +29,7 @@ use std::time::Instant;
 #[command(
     name = "hzip",
     version = "2.0.0",
-    about = "HyperZip V2.0 — Ultra-fast native Rust multi-format archiver for Windows",
+    about = "HyperZip  — Ultra-fast native Rust multi-format archiver for Windows",
     long_about = None
 )]
 struct Cli {
@@ -112,6 +113,23 @@ impl From<CliCodec> for CodecChoice {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CliConflict {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl From<CliConflict> for OverwritePolicy {
+    fn from(c: CliConflict) -> Self {
+        match c {
+            CliConflict::Overwrite => OverwritePolicy::Overwrite,
+            CliConflict::Skip => OverwritePolicy::Skip,
+            CliConflict::Rename => OverwritePolicy::AutoRename,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum CliFaultPolicy {
     Strict,
     SkipCorrupt,
@@ -188,12 +206,25 @@ enum Commands {
         /// Split into volumes (e.g. 100MB, 500MB, 2GB, 4GB, fat32)
         #[arg(long)]
         split: Option<String>,
-        /// Create Reed-Solomon recovery record (.hrr) with N% redundancy (5..50)
+        /// Create a PAR2 recovery set (.par2) with N% redundancy (5..50)
         #[arg(long)]
         recovery: Option<u8>,
         /// Update/append into an existing archive instead of recreating
         #[arg(short = 'u', long)]
         update: bool,
+        /// Privacy / Clean Mode: strip timestamps, ACL/owner metadata, and OS junk files
+        #[arg(long)]
+        privacy: bool,
+        /// Delete source files/folders after successful archiving
+        #[arg(long)]
+        delete_sources: bool,
+        /// Exclude patterns (comma-separated or repeatable, e.g. -x target/,node_modules/,.git/,*.tmp)
+        #[arg(short = 'x', long = "exclude", value_delimiter = ',')]
+        exclude: Vec<String>,
+        /// Disable chunk-parallel compression of large Zstd ZIP entries (single-frame,
+        /// strict compatibility with third-party ZIP+Zstd readers; slower)
+        #[arg(long)]
+        no_zip_parallel: bool,
     },
 
     /// Extract an archive
@@ -210,6 +241,9 @@ enum Commands {
         /// Overwrite existing files (default: true)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         overwrite: bool,
+        /// Conflict policy for existing files: overwrite | skip | rename (auto "name (1).ext")
+        #[arg(long, value_enum, default_value_t = CliConflict::Overwrite)]
+        conflict: CliConflict,
         /// Decryption password
         #[arg(short = 'p', long)]
         password: Option<String>,
@@ -228,6 +262,26 @@ enum Commands {
         /// Zip Bomb max compression ratio threshold (default: 100.0)
         #[arg(long)]
         max_ratio: Option<f64>,
+        /// Disable Mark of the Web (Zone.Identifier) inheritance on extracted files
+        #[arg(long)]
+        no_motw: bool,
+        /// Run Windows Defender (MpCmdRun.exe) scan before extracting
+        #[arg(long)]
+        defender_scan: bool,
+        /// Run Windows AMSI in-memory scan on extracted files
+        #[arg(long)]
+        amsi_scan: bool,
+        /// Block extraction of filenames containing RTLO / bidi override characters
+        /// (now on by default; see `--no-block-rtlo` to disable)
+        #[arg(long)]
+        block_rtlo: bool,
+        /// Disable the default RTLO / bidi override hard block during extraction
+        #[arg(long)]
+        no_block_rtlo: bool,
+        /// Skip Windows Defender (MpCmdRun.exe) custom scan even when enabled.
+        /// Useful when Defender false-positives on legitimate packed/self-extracting archives.
+        #[arg(long)]
+        no_defender: bool,
     },
 
     /// List archive contents
@@ -282,21 +336,15 @@ enum Commands {
         /// Export manifest to file (e.g. checksums.sha256 or checksums.blake3)
         #[arg(long)]
         export: Option<PathBuf>,
-        /// Algorithm for export/verify
-        #[arg(long, value_enum, default_value_t = CliHashAlgo::Sha256)]
-        algo: CliHashAlgo,
+        /// Algorithm for export/verify (verify auto-detects from manifest extension when omitted)
+        #[arg(long, value_enum)]
+        algo: Option<CliHashAlgo>,
         /// Verify a manifest file (.sha256 / .blake3 / .crc32)
         #[arg(long)]
         verify: Option<PathBuf>,
     },
 
-    /// Create, verify, or apply Reed-Solomon (.hrr) recovery records
-    Recover {
-        #[command(subcommand)]
-        action: RecoverCmd,
-    },
-
-    /// Repair/salvage a damaged archive (uses .hrr if present, else raw ZIP scavenger)
+    /// Repair/salvage a damaged archive (uses sibling .par2 if present, else raw ZIP scavenger)
     Repair {
         /// Damaged archive path
         archive: PathBuf,
@@ -306,6 +354,101 @@ enum Commands {
         /// Filename encoding override
         #[arg(long, default_value = "auto")]
         encoding: String,
+    },
+
+    /// Compare two archives entry-by-entry (added / removed / modified / identical)
+    Diff {
+        /// Base (older) archive
+        base: PathBuf,
+        /// Target (newer) archive
+        target: PathBuf,
+        /// Password for the base archive
+        #[arg(short = 'p', long)]
+        base_password: Option<String>,
+        /// Password for the target archive
+        #[arg(long)]
+        target_password: Option<String>,
+        /// Disable automatic DPAPI Password Vault trial
+        #[arg(long)]
+        no_vault: bool,
+        /// Filename encoding override
+        #[arg(long, default_value = "auto")]
+        encoding: String,
+        /// Include unchanged (identical) entries in the report
+        #[arg(long)]
+        include_identical: bool,
+    },
+
+    /// Build an incremental patch archive with entries added/changed in target vs base
+    Patch {
+        /// Base (older) archive
+        base: PathBuf,
+        /// Target (newer) archive
+        target: PathBuf,
+        /// Output patch archive path (e.g. patch.zip, patch.7z)
+        output: PathBuf,
+        /// Password for the base archive
+        #[arg(short = 'p', long)]
+        base_password: Option<String>,
+        /// Password for the target archive
+        #[arg(long)]
+        target_password: Option<String>,
+        /// Disable automatic DPAPI Password Vault trial
+        #[arg(long)]
+        no_vault: bool,
+        /// Compression preset for the patch archive
+        #[arg(long, value_enum, default_value_t = CliPreset::Balanced)]
+        preset: CliPreset,
+        /// Explicit codec override for the patch archive
+        #[arg(long, value_enum, default_value_t = CliCodec::Auto)]
+        codec: CliCodec,
+        /// Compression level override for the patch archive
+        #[arg(long)]
+        level: Option<i32>,
+        /// AES-256 password for the patch archive itself
+        #[arg(long)]
+        password: Option<String>,
+        /// Encrypt patch archive filenames/headers (.7z)
+        #[arg(long)]
+        encrypt_headers: bool,
+    },
+
+    /// Repack a read-only archive (RAR/CAB/ISO/MSI/...) into a writable ZIP/7z/TAR archive
+    Convert {
+        /// Input archive (any readable format)
+        input: PathBuf,
+        /// Output archive (.zip, .7z, .tar.zst, ...)
+        output: PathBuf,
+        /// Password for the input archive
+        #[arg(short = 'p', long)]
+        password: Option<String>,
+        /// Disable automatic DPAPI Password Vault trial for the input archive
+        #[arg(long)]
+        no_vault: bool,
+        /// Compression preset for the output archive
+        #[arg(long, value_enum, default_value_t = CliPreset::Balanced)]
+        preset: CliPreset,
+        /// Explicit codec override for the output archive
+        #[arg(long, value_enum, default_value_t = CliCodec::Auto)]
+        codec: CliCodec,
+        /// Compression level override for the output archive
+        #[arg(long)]
+        level: Option<i32>,
+        /// AES-256 password for the output archive
+        #[arg(long = "out-password")]
+        out_password: Option<String>,
+        /// Encrypt output archive filenames/headers (.7z)
+        #[arg(long)]
+        encrypt_headers: bool,
+        /// Split the output archive into volumes (e.g. 500MB)
+        #[arg(long)]
+        split: Option<String>,
+        /// Create a PAR2 recovery set (.par2) with N% redundancy (5..50)
+        #[arg(long)]
+        recovery: Option<u8>,
+        /// Delete the input archive after a successful conversion
+        #[arg(long)]
+        delete_source: bool,
     },
 
     /// Split a file into numbered volumes (.001, .002, ...)
@@ -326,10 +469,22 @@ enum Commands {
         output: PathBuf,
     },
 
+    /// Create, verify, or repair standard PAR2 (.par2) recovery sets
+    Par2 {
+        #[command(subcommand)]
+        action: Par2Cmd,
+    },
+
     /// Manage Windows DPAPI local encrypted Password Vault
     Vault {
         #[command(subcommand)]
         action: VaultCmd,
+    },
+
+    /// Strong password generator & offline weak-password checker
+    Pw {
+        #[command(subcommand)]
+        action: PwCmd,
     },
 
     /// Manage Windows 11/10 Explorer right-click menu & file associations
@@ -350,28 +505,37 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
-enum RecoverCmd {
-    /// Generate Reed-Solomon recovery record (.hrr)
+enum Par2Cmd {
+    /// Create a PAR2 recovery set (.par2 index + .volXX+YY.par2 volumes)
     Create {
-        archive: PathBuf,
-        /// Redundancy percentage (5..=50, default 10)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Redundancy percentage (1..=100, default 10)
         #[arg(short = 'r', long, default_value_t = 10)]
         redundancy: u8,
-        /// Custom output .hrr path
+        /// Number of source slices per file set (auto when omitted)
+        #[arg(long)]
+        blocks: Option<u32>,
+        /// Explicit slice size (e.g. 512KB, 1MB)
+        #[arg(long)]
+        block_size: Option<String>,
+        /// Explicit recovery block count (overrides --redundancy)
+        #[arg(long)]
+        recovery_blocks: Option<u32>,
+        /// Output index path (default: <first file>.par2)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
-    /// Verify archive integrity against its .hrr recovery record
+    /// Verify data files against a PAR2 recovery set
     Verify {
-        archive: PathBuf,
-        #[arg(long)]
-        hrr: Option<PathBuf>,
+        par2: PathBuf,
     },
-    /// Automatically reconstruct damaged archive shards in-place using .hrr
+    /// Repair damaged/missing data files using a PAR2 recovery set
     Repair {
-        archive: PathBuf,
-        #[arg(long)]
-        hrr: Option<PathBuf>,
+        par2: PathBuf,
+        /// Restore repaired files into this directory instead of in place
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -388,6 +552,23 @@ enum VaultCmd {
     List,
     /// Remove a password entry by ID
     Remove { id: u64 },
+}
+
+#[derive(Subcommand)]
+enum PwCmd {
+    /// Generate a high-entropy random password using OS CSPRNG
+    Gen {
+        #[arg(short = 'l', long, default_value_t = 20)]
+        length: usize,
+        #[arg(long)]
+        no_symbols: bool,
+        #[arg(long)]
+        save_label: Option<String>,
+    },
+    /// Evaluate password strength and check against common weak passwords
+    Check {
+        password: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -456,10 +637,168 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
+fn ensure_vault_unlocked() -> Result<()> {
+    if HyperConfig::load().require_windows_hello_for_vault {
+        PasswordVault::verify_with_windows_hello("验证 Windows Hello 身份以访问 HyperZip 本地密码本")?;
+    }
+    Ok(())
+}
+
+fn resolve_vault_auto_try(requested: bool) -> Result<bool> {
+    if !requested {
+        return Ok(false);
+    }
+    let cfg = HyperConfig::load();
+    if !cfg.auto_try_vault {
+        return Ok(false);
+    }
+    if cfg.require_windows_hello_for_vault {
+        PasswordVault::verify_with_windows_hello("验证 Windows Hello 身份以允许命令行访问本地密码本")?;
+    }
+    Ok(true)
+}
+
 fn parse_encoding(s: &str) -> Result<EncodingChoice> {
     EncodingChoice::from_cli_str(s).with_context(|| {
         format!("Unknown encoding '{s}'. Supported: auto, utf-8, gbk, gb18030, shift-jis, big5, euc-kr, windows-1252")
     })
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn run_par2_command(action: Par2Cmd, json_mode: bool, cancel: &CancelToken) -> Result<()> {
+    match action {
+        Par2Cmd::Create {
+            files,
+            redundancy,
+            blocks,
+            block_size,
+            recovery_blocks,
+            output,
+        } => {
+            if !(1..=100).contains(&redundancy) {
+                bail!("--redundancy must be between 1 and 100");
+            }
+            let block_size = match block_size {
+                Some(ref s) => Some(VolumePreset::parse_size_str(s)?),
+                None => None,
+            };
+            let index = output.unwrap_or_else(|| {
+                let first = files
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "recovery".to_string());
+                let parent = files.first().and_then(|p| p.parent()).unwrap_or(Path::new(""));
+                parent.join(format!("{first}.par2"))
+            });
+            let opts = Par2CreateOptions {
+                redundancy_percent: redundancy,
+                block_count: blocks,
+                block_size,
+                recovery_block_count: recovery_blocks,
+            };
+            let cb = make_progress_callback(json_mode);
+            let report = par2::create_par2(&files, &index, &opts, &cancel, Some(&cb))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"complete","result":report})
+                );
+            } else {
+                eprintln!();
+                println!(
+                    "Created PAR2 set {} ({} file(s), {} source slice(s), {} recovery slice(s), slice size {} B) in {} ms",
+                    report.index_path.display(),
+                    report.files.len(),
+                    report.total_slices,
+                    report.recovery_slices,
+                    report.slice_size,
+                    report.elapsed_ms
+                );
+                for v in &report.volume_paths {
+                    println!("  {}", v.display());
+                }
+            }
+        }
+        Par2Cmd::Verify { par2 } => {
+            let report = par2::verify_par2(&par2)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"complete","result":report})
+                );
+            } else {
+                println!(
+                    "PAR2 {}: {} ({} / {} slices intact, {} recovery slices available, {} damaged packet(s))",
+                    report.par2_path.display(),
+                    if report.complete {
+                        "COMPLETE"
+                    } else if report.repairable {
+                        "DAMAGED (repairable)"
+                    } else {
+                        "DAMAGED (not repairable)"
+                    },
+                    report.intact_slices,
+                    report.total_slices,
+                    report.recovery_slices_available,
+                    report.damaged_packets
+                );
+                for f in &report.files {
+                    println!(
+                        "  [{}] {} ({}/{} slices)",
+                        if f.complete { "OK" } else if f.exists { "DAMAGED" } else { "MISSING" },
+                        f.name,
+                        f.intact_slices,
+                        f.expected_slices
+                    );
+                }
+            }
+            if !report.complete && !report.repairable {
+                std::process::exit(2);
+            }
+        }
+        Par2Cmd::Repair { par2, output } => {
+            let cb = make_progress_callback(json_mode);
+            let report =
+                par2::repair_par2(&par2, output.as_deref(), &cancel, Some(&cb))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"complete","result":report})
+                );
+            } else {
+                eprintln!();
+                if report.already_complete {
+                    println!("All files verified intact; nothing to repair.");
+                } else {
+                    println!(
+                        "Repaired {} file(s), reconstructed {} slice(s); verified {}/{} file(s) in {} ms",
+                        report.repaired_files,
+                        report.reconstructed_slices,
+                        report.verified_files,
+                        report.total_files,
+                        report.elapsed_ms
+                    );
+                    for r in &report.restored {
+                        println!("  restored {} -> {}", r.name, r.path.display());
+                    }
+                    for b in &report.backups {
+                        println!("  backup kept: {}", b.display());
+                    }
+                }
+            }
+            if report.verified_files < report.total_files {
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -486,6 +825,10 @@ fn main() -> Result<()> {
             split,
             recovery,
             update,
+            privacy,
+            delete_sources,
+            exclude,
+            no_zip_parallel,
         } => {
             let split_bytes = match split {
                 Some(ref s) => Some(VolumePreset::parse_size_str(s)?),
@@ -507,8 +850,13 @@ fn main() -> Result<()> {
                 recovery_percent: recovery,
                 threads,
                 core_mode,
+                privacy_mode: privacy,
+                delete_sources_after_compress: delete_sources,
+                exclude_patterns: exclude,
+                zip_mt_zstd: !no_zip_parallel,
             };
 
+            let use_vault = resolve_vault_auto_try(true)?;
             if update && archive.exists() {
                 HyperEngine::modify(
                     &archive,
@@ -517,7 +865,7 @@ fn main() -> Result<()> {
                     comment.as_deref().map(Some),
                     &opts,
                     password.as_deref(),
-                    true,
+                    use_vault,
                     &cancel,
                 )?;
                 if json_mode {
@@ -558,8 +906,8 @@ fn main() -> Result<()> {
                     if report.volumes.len() > 1 {
                         println!("Split into {} volumes.", report.volumes.len());
                     }
-                    if let Some(ref hrr) = report.recovery_record {
-                        println!("Recovery record created: {}", hrr.display());
+                    if let Some(ref par2_index) = report.recovery_record {
+                        println!("PAR2 recovery set created: {}", par2_index.display());
                     }
                 }
             }
@@ -570,18 +918,26 @@ fn main() -> Result<()> {
             output,
             smart,
             overwrite,
+            conflict,
             password,
             no_vault,
             encoding,
             fault_policy,
             only,
             max_ratio,
+            no_motw,
+            defender_scan,
+            amsi_scan,
+            block_rtlo,
+            no_block_rtlo,
+            no_defender,
         } => {
             let mut opts = ExtractOptions {
                 smart_extract: smart,
                 overwrite,
+                overwrite_policy: conflict.into(),
                 password,
-                use_password_vault: !no_vault,
+                use_password_vault: resolve_vault_auto_try(!no_vault)?,
                 encoding: parse_encoding(&encoding)?,
                 fault_policy: fault_policy.into(),
                 selected_entries: only,
@@ -591,6 +947,28 @@ fn main() -> Result<()> {
             };
             if let Some(r) = max_ratio {
                 opts.security.max_compression_ratio = r;
+            }
+            if no_motw {
+                opts.security.propagate_motw = false;
+            }
+            if defender_scan {
+                opts.security.defender_scan_before_extract = true;
+            }
+            if amsi_scan {
+                opts.security.amsi_scan_enabled = true;
+            }
+            // `block_rtlo_names` now defaults to `true`. `--block-rtlo` remains an
+            // explicit on switch (no-op vs. default), `--no-block-rtlo` is the opt-out.
+            if block_rtlo {
+                opts.security.block_rtlo_names = true;
+            }
+            if no_block_rtlo {
+                opts.security.block_rtlo_names = false;
+                eprintln!("--no-block-rtlo: RTLO/bidi override hard block disabled (visual escaping still applies)");
+            }
+            if no_defender {
+                opts.security.skip_defender_protection = true;
+                eprintln!("--no-defender: skipping Windows Defender (MpCmdRun.exe) custom scan");
             }
             let cb = make_progress_callback(json_mode);
             let report = HyperEngine::extract(&archive, &output, &opts, &cancel, Some(&cb))?;
@@ -611,6 +989,12 @@ fn main() -> Result<()> {
                     report.output_dir.display(),
                     report.elapsed_ms
                 );
+                if report.skipped_existing > 0 {
+                    println!(
+                        "Skipped {} existing file(s) per conflict policy.",
+                        report.skipped_existing
+                    );
+                }
                 if !report.skipped_corrupt.is_empty() {
                     println!(
                         "Warning: {} corrupted entries were skipped:",
@@ -619,6 +1003,9 @@ fn main() -> Result<()> {
                     for c in &report.skipped_corrupt {
                         println!("  - {}: {}", c.entry_path, c.reason);
                     }
+                }
+                for w in &report.warnings {
+                    println!("[Security] {w}");
                 }
             }
         }
@@ -631,8 +1018,12 @@ fn main() -> Result<()> {
             no_vault,
         } => {
             let enc = parse_encoding(&encoding)?;
-            let (info, mut entries) =
-                HyperEngine::list(&archive, enc, password.as_deref(), !no_vault)?;
+            let (info, mut entries) = HyperEngine::list(
+                &archive,
+                enc,
+                password.as_deref(),
+                resolve_vault_auto_try(!no_vault)?,
+            )?;
 
             if let Some(ref pat) = filter {
                 if let Ok(re) = regex::Regex::new(pat) {
@@ -691,6 +1082,7 @@ fn main() -> Result<()> {
             let opts = ExtractOptions {
                 password,
                 encoding: parse_encoding(&encoding)?,
+                use_password_vault: resolve_vault_auto_try(true)?,
                 threads,
                 core_mode,
                 ..Default::default()
@@ -731,7 +1123,7 @@ fn main() -> Result<()> {
                 None,
                 &CompressOptions::default(),
                 password.as_deref(),
-                true,
+                resolve_vault_auto_try(true)?,
                 &cancel,
             )?;
             if json_mode {
@@ -754,9 +1146,10 @@ fn main() -> Result<()> {
             algo,
             verify,
         } => {
-            let algorithm: HashAlgorithm = algo.into();
+            let algorithm: HashAlgorithm = algo.unwrap_or(CliHashAlgo::Sha256).into();
             if let Some(manifest) = verify {
-                let report = hash::verify_manifest(&manifest, Some(algorithm), Some(&cancel))?;
+                let algo_override = algo.map(HashAlgorithm::from);
+                let report = hash::verify_manifest(&manifest, algo_override, Some(&cancel))?;
                 if json_mode {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -816,57 +1209,6 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Recover { action } => match action {
-            RecoverCmd::Create {
-                archive,
-                redundancy,
-                output,
-            } => {
-                let rep = recovery::create_recovery_record(&archive, redundancy, output.as_deref())?;
-                if json_mode {
-                    println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
-                    println!(
-                        "Created recovery record {} ({}% redundancy, {} stripes, {}+{} shards/stripe)",
-                        rep.recovery_path.display(),
-                        rep.redundancy_percent,
-                        rep.stripe_count,
-                        rep.data_shards_per_stripe,
-                        rep.parity_shards_per_stripe
-                    );
-                }
-            }
-            RecoverCmd::Verify { archive, hrr } => {
-                let hrr_path = hrr.unwrap_or_else(|| recovery::default_recovery_path(&archive));
-                let rep = recovery::verify_recovery_record(&archive, &hrr_path)?;
-                if json_mode {
-                    println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
-                    println!(
-                        "Recovery verify: intact={} repairable={} damaged_data={} damaged_parity={}",
-                        rep.intact,
-                        rep.repairable,
-                        rep.damaged_data_shards,
-                        rep.damaged_parity_shards
-                    );
-                }
-            }
-            RecoverCmd::Repair { archive, hrr } => {
-                let hrr_path = hrr.unwrap_or_else(|| recovery::default_recovery_path(&archive));
-                let rep = recovery::repair_with_recovery_record(&archive, &hrr_path)?;
-                if json_mode {
-                    println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
-                    println!(
-                        "Repaired {} damaged shard(s) in {} — BLAKE3 verified: {}",
-                        rep.repaired_shards,
-                        rep.archive_path.display(),
-                        rep.verified_blake3_ok
-                    );
-                }
-            }
-        },
-
         Commands::Repair {
             archive,
             output,
@@ -875,6 +1217,7 @@ fn main() -> Result<()> {
             let opts = ExtractOptions {
                 encoding: parse_encoding(&encoding)?,
                 fault_policy: FaultPolicy::BestEffortRecover,
+                use_password_vault: resolve_vault_auto_try(true)?,
                 ..Default::default()
             };
             let rep = HyperEngine::repair(&archive, &output, &opts, &cancel)?;
@@ -882,12 +1225,230 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
                 println!(
-                    "Repair complete ({} ms) | Used .hrr: {} | Recovered: {} | Bytes: {} | Corrupt reports: {}",
+                    "Repair complete ({} ms) | Used PAR2: {} | Recovered: {} | Bytes: {} | Corrupt reports: {}",
                     rep.elapsed_ms,
                     rep.used_recovery_record,
                     rep.recovered_entries,
                     format_bytes(rep.total_recovered_bytes),
                     rep.corrupted_entries.len()
+                );
+            }
+        }
+
+        Commands::Diff {
+            base,
+            target,
+            base_password,
+            target_password,
+            no_vault,
+            encoding,
+            include_identical,
+        } => {
+            let opts = DiffOptions {
+                base_password: base_password.filter(|s| !s.is_empty()),
+                target_password: target_password.filter(|s| !s.is_empty()),
+                use_vault: resolve_vault_auto_try(!no_vault)?,
+                encoding: parse_encoding(&encoding)?,
+                include_identical,
+            };
+            let report = diff_archives(&base, &target, &opts)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Diff {} -> {}: +{} added, -{} removed, ~{} modified, ~{} size-changed, ={} identical ({} ms)",
+                    report.base_path.display(),
+                    report.target_path.display(),
+                    report.added_count,
+                    report.removed_count,
+                    report.modified_count,
+                    report.size_changed_count,
+                    report.identical_count,
+                    report.elapsed_ms
+                );
+                for e in &report.entries {
+                    let sizes = match (e.base_size, e.target_size) {
+                        (Some(b), Some(t)) => format!("{b} -> {t} B"),
+                        (None, Some(t)) => format!("new {t} B"),
+                        (Some(b), None) => format!("was {b} B"),
+                        (None, None) => String::new(),
+                    };
+                    println!("  [{}] {} {}", e.kind.label(), e.path, sizes);
+                }
+            }
+        }
+
+        Commands::Patch {
+            base,
+            target,
+            output,
+            base_password,
+            target_password,
+            no_vault,
+            preset,
+            codec,
+            level,
+            password,
+            encrypt_headers,
+        } => {
+            let diff_opts = DiffOptions {
+                base_password: base_password.filter(|s| !s.is_empty()),
+                target_password: target_password.filter(|s| !s.is_empty()),
+                use_vault: resolve_vault_auto_try(!no_vault)?,
+                encoding: EncodingChoice::Auto,
+                include_identical: false,
+            };
+            let comp_opts = CompressOptions {
+                format: None,
+                preset: preset.into(),
+                codec: codec.into(),
+                level,
+                password: password.filter(|s| !s.is_empty()),
+                encrypt_headers,
+                threads,
+                core_mode,
+                ..Default::default()
+            };
+            let cb = make_progress_callback(json_mode);
+            let report = build_incremental_patch(
+                &base,
+                &target,
+                &output,
+                &diff_opts,
+                &comp_opts,
+                &cancel,
+                Some(&cb),
+            )?;
+            if !json_mode {
+                eprintln!();
+                println!(
+                    "Created incremental patch {} ({} items, {} bytes) in {} ms",
+                    report.output_path.display(),
+                    report.input_files,
+                    report.archive_bytes,
+                    report.elapsed_ms
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"complete","result":report})
+                );
+            }
+        }
+
+        Commands::Convert {
+            input,
+            output,
+            password,
+            no_vault,
+            preset,
+            codec,
+            level,
+            out_password,
+            encrypt_headers,
+            split,
+            recovery,
+            delete_source,
+        } => {
+            let fmt = ArchiveFormat::from_path_extension(&output).ok_or_else(|| {
+                anyhow::anyhow!("Unknown output archive extension: {}", output.display())
+            })?;
+            if !fmt.is_writable() {
+                bail!(
+                    "Output format {} is read-only; choose .zip, .7z, .tar.*, or a stream format",
+                    fmt.display_name()
+                );
+            }
+            if same_file(&input, &output) {
+                bail!("Input and output must be different files");
+            }
+            let unique = format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let stage = std::env::temp_dir()
+                .join("HyperZip")
+                .join("convert")
+                .join(&unique);
+            std::fs::create_dir_all(&stage)?;
+            let extract_opts = ExtractOptions {
+                overwrite: true,
+                password: password.filter(|s| !s.is_empty()),
+                use_password_vault: resolve_vault_auto_try(!no_vault)?,
+                encoding: EncodingChoice::Auto,
+                fault_policy: FaultPolicy::SkipCorrupt,
+                core_mode,
+                threads,
+                ..Default::default()
+            };
+            let extract_res = HyperEngine::extract(&input, &stage, &extract_opts, &cancel, None);
+            if let Err(e) = extract_res {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e.into());
+            }
+            let children: Vec<PathBuf> = std::fs::read_dir(&stage)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            if children.is_empty() {
+                let _ = std::fs::remove_dir_all(&stage);
+                bail!(
+                    "Input archive {} contains no extractable entries",
+                    input.display()
+                );
+            }
+            let split_bytes = match split {
+                Some(ref s) => Some(VolumePreset::parse_size_str(s)?),
+                None => None,
+            };
+            let comp_opts = CompressOptions {
+                format: Some(fmt),
+                preset: preset.into(),
+                codec: codec.into(),
+                level,
+                password: out_password.filter(|s| !s.is_empty()),
+                encrypt_headers,
+                split_volume_size: split_bytes,
+                recovery_percent: recovery,
+                threads,
+                core_mode,
+                ..Default::default()
+            };
+            let cb = make_progress_callback(json_mode);
+            let comp_res = HyperEngine::compress(&output, &children, &comp_opts, &cancel, Some(&cb));
+            let _ = std::fs::remove_dir_all(&stage);
+            let report = comp_res?;
+            if delete_source {
+                if input.is_dir() {
+                    let _ = std::fs::remove_dir_all(&input);
+                } else {
+                    let _ = std::fs::remove_file(&input);
+                }
+            }
+            if !json_mode {
+                eprintln!();
+                println!(
+                    "Converted {} -> {} ({}, {} items, {} bytes) in {} ms",
+                    input.display(),
+                    report.output_path.display(),
+                    report.format.display_name(),
+                    report.input_files,
+                    report.archive_bytes,
+                    report.elapsed_ms
+                );
+                if report.volumes.len() > 1 {
+                    println!("Split into {} volumes.", report.volumes.len());
+                }
+                if let Some(ref par2_index) = report.recovery_record {
+                    println!("PAR2 recovery set created: {}", par2_index.display());
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"complete","result":report})
                 );
             }
         }
@@ -928,7 +1489,10 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::Par2 { action } => run_par2_command(action, json_mode, &cancel)?,
+
         Commands::Vault { action } => {
+            ensure_vault_unlocked()?;
             let mut vault = PasswordVault::open_default()?;
             match action {
                 VaultCmd::Add { label, password } => {
@@ -980,6 +1544,8 @@ fn main() -> Result<()> {
                     &cli_path,
                     dll_opt,
                     associate,
+                    &[],
+                    &[],
                 )?;
                 println!("Registered HyperZip Windows Explorer context menu.");
             }
@@ -1020,7 +1586,7 @@ fn main() -> Result<()> {
                     }))?
                 );
             } else {
-                println!("HyperZip V2.0.0 — System & Engine Diagnostics");
+                println!("HyperZip — System & Engine Diagnostics");
                 println!("==============================================");
                 println!(
                     "CPU Arch: {} | Best SIMD Path: {} (AVX-512={}, AVX2={}, AES-NI={}, PCLMUL={})",
@@ -1036,14 +1602,74 @@ fn main() -> Result<()> {
                 println!("Portable Mode: {} | Config: {}", portable, cfg_p.display());
                 println!("Supported Formats ({}):", ArchiveFormat::all_formats().len());
                 for f in ArchiveFormat::all_formats() {
-                    println!(
-                        "  - {:<34} [{}]",
-                        f.display_name(),
-                        if f.is_writable() { "R/W" } else { "Read-Only" }
-                    );
+                    let mut caps = vec![if f.is_writable() { "R/W" } else { "Read-Only" }];
+                    if f.is_streaming_compound() {
+                        caps.push("Stream");
+                    }
+                    if f.supports_encryption() {
+                        caps.push("Encrypt");
+                    }
+                    println!("  - {:<34} [{}]", f.display_name(), caps.join(", "));
                 }
             }
         }
+
+        Commands::Pw { action } => match action {
+            PwCmd::Gen {
+                length,
+                no_symbols,
+                save_label,
+            } => {
+                let opts = hyperzip_core::PasswordGenOptions {
+                    length,
+                    symbols: !no_symbols,
+                    ..Default::default()
+                };
+                let pw = hyperzip_core::generate_strong_password(&opts);
+                let report = hyperzip_core::evaluate_password_strength(&pw);
+                if let Some(label) = save_label {
+                    ensure_vault_unlocked()?;
+                    let mut vault = PasswordVault::open_default()?;
+                    vault.add(label, &pw)?;
+                }
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "password": pw.as_str(),
+                            "strength": report,
+                        })
+                    );
+                } else {
+                    println!("{}", pw.as_str());
+                    eprintln!(
+                        "Strength: {} ({}/100, {:.1} bits entropy)",
+                        report.level.label_en(),
+                        report.score,
+                        report.entropy_bits
+                    );
+                }
+            }
+            PwCmd::Check { password } => {
+                let report = hyperzip_core::evaluate_password_strength(&password);
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Strength: {} ({}/100, {:.1} bits entropy)",
+                        report.level.label_en(),
+                        report.score,
+                        report.entropy_bits
+                    );
+                    for w in &report.warnings {
+                        println!("  [!] {w}");
+                    }
+                    for s in &report.suggestions {
+                        println!("  [tip] {s}");
+                    }
+                }
+            }
+        },
 
         Commands::Bench { small_files } => {
             run_builtin_benchmark(small_files, threads, core_mode, json_mode)?;
@@ -1063,7 +1689,7 @@ fn run_builtin_benchmark(
     let src_dir = tmp.path().join("small_set");
     std::fs::create_dir_all(&src_dir)?;
 
-    let payload = "HyperZip V2.0 SIMD Benchmark Payload — Rust zero-copy parallel engine!\n".repeat(60);
+    let payload = "HyperZip  SIMD Benchmark Payload — Rust zero-copy parallel engine!\n".repeat(60);
     for i in 0..small_files {
         let p = src_dir.join(format!("file_{i:06}.txt"));
         std::fs::write(&p, &payload)?;
@@ -1161,7 +1787,7 @@ fn run_builtin_benchmark(
             }))?
         );
     } else {
-        println!("HyperZip V2.0 Benchmark ({small_files} x 4KB files, {}):", format_bytes(comp_rep.total_input_bytes));
+        println!("HyperZip  Benchmark ({small_files} x 4KB files, {}):", format_bytes(comp_rep.total_input_bytes));
         println!("  ZIP Compress (Fast/Zstd):      {zip_compress_ms} ms -> {}", format_bytes(comp_rep.archive_bytes));
         println!("  ZIP Parallel Extract (mmap):   {par_ms} ms");
         println!("  ZIP Single-Thread Extract:     {st_ms} ms");

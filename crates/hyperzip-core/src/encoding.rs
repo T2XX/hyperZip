@@ -40,9 +40,9 @@ impl EncodingChoice {
             Self::Utf8 => "UTF-8",
             Self::Gbk => "GBK (简体中文)",
             Self::Gb18030 => "GB18030 (中文扩展)",
-            Self::ShiftJis => "Shift-JIS (日本語)",
-            Self::Big5 => "Big5 (繁體中文)",
-            Self::EucKr => "EUC-KR (한국어)",
+            Self::ShiftJis => "Shift-JIS (日文)",
+            Self::Big5 => "Big5 (繁体中文)",
+            Self::EucKr => "EUC-KR (韩文)",
             Self::Windows1252 => "Windows-1252 (Latin)",
         }
     }

@@ -24,7 +24,7 @@ pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
             };
             let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-            let desc: Vec<u16> = "HyperZip V2 Password Vault\0".encode_utf16().collect();
+            let desc: Vec<u16> = "HyperZip Password Vault\0".encode_utf16().collect();
 
             CryptProtectData(
                 &in_blob,

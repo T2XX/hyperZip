@@ -1,9 +1,9 @@
-//! Comprehensive end-to-end test suite verifying every requirement of HyperZip V2.0 PRD.
+//! Comprehensive end-to-end test suite verifying every requirement of HyperZip PRD.
 
 use hyperzip_core::encoding::{decode_filename, detect_filenames_encoding, redecode_entries, EncodingChoice};
 use hyperzip_core::formats::resolve_smart_extract_dir;
 use hyperzip_core::hash::{self, HashAlgorithm};
-use hyperzip_core::recovery;
+use hyperzip_core::par2;
 use hyperzip_core::security::{sanitize_archive_path, validate_symlink_target, SecurityPolicy, ZipBombGuard};
 use hyperzip_core::smart::{cluster_files_for_solid, should_smart_store, InputFile};
 use hyperzip_core::split;
@@ -24,7 +24,7 @@ fn create_sample_tree(root: &Path) -> PathBuf {
     std::fs::create_dir_all(dir.join("docs")).unwrap();
     std::fs::write(
         dir.join("src/main.rs"),
-        "fn main() { println!(\"Hello HyperZip V2.0!\"); }\n".repeat(40),
+        "fn main() { println!(\"Hello HyperZip !\"); }\n".repeat(40),
     )
     .unwrap();
     std::fs::write(
@@ -57,7 +57,7 @@ fn test_zip_full_rw_parallel_aes_modify_and_comments() {
         preset: CompressionPreset::Fast,
         codec: CodecChoice::Zstd,
         smart_store: true,
-        comment: Some("HyperZip V2.0 Comment".to_string()),
+        comment: Some("HyperZip Comment".to_string()),
         ..Default::default()
     };
     let rep = HyperEngine::compress(&zip_path, &[src.clone()], &opts, &cancel, None).unwrap();
@@ -66,7 +66,7 @@ fn test_zip_full_rw_parallel_aes_modify_and_comments() {
 
     // 2. List & verify comment
     let (info, entries) = HyperEngine::list(&zip_path, EncodingChoice::Auto, None, false).unwrap();
-    assert_eq!(info.comment.as_deref(), Some("HyperZip V2.0 Comment"));
+    assert_eq!(info.comment.as_deref(), Some("HyperZip Comment"));
     assert!(entries.len() >= 3);
 
     // 3. In-place Modify: add a new file & delete config.json
@@ -475,16 +475,28 @@ fn test_split_volumes_and_multivolume_transparent_extract() {
 }
 
 #[test]
-fn test_reed_solomon_recovery_record_repairs_corruption() {
+fn test_par2_recovery_set_repairs_corruption() {
     let tmp = tempfile::tempdir().unwrap();
     let arc = tmp.path().join("important.bin");
     let original: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&arc, &original).unwrap();
     let orig_hash = hash::compute_file_hashes(&arc, None).unwrap().blake3;
+    let cancel = CancelToken::new();
 
-    // 1. Create 15% Reed-Solomon recovery record
-    let create_rep = recovery::create_recovery_record(&arc, 15, None).unwrap();
-    assert!(create_rep.recovery_path.exists());
+    // 1. Create 15% PAR2 recovery set
+    let create_rep = par2::create_par2(
+        std::slice::from_ref(&arc),
+        &par2::default_par2_path(&arc),
+        &par2::Par2CreateOptions {
+            redundancy_percent: 15,
+            ..Default::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+    assert!(create_rep.index_path.exists());
+    assert!(create_rep.recovery_slices >= 1);
 
     // 2. Inject severe corruption (overwrite 2000 bytes in the middle with 0xFF)
     {
@@ -494,15 +506,15 @@ fn test_reed_solomon_recovery_record_repairs_corruption() {
     }
 
     // 3. Verify detects damage and reports repairable
-    let ver = recovery::verify_recovery_record(&arc, &create_rep.recovery_path).unwrap();
-    assert!(!ver.intact);
+    let ver = par2::verify_par2(&create_rep.index_path).unwrap();
+    assert!(!ver.complete);
     assert!(ver.repairable);
-    assert!(ver.damaged_data_shards >= 1);
+    assert!(ver.missing_slices >= 1);
 
     // 4. Repair mathematically and confirm bit-for-bit BLAKE3 match!
-    let rep = recovery::repair_with_recovery_record(&arc, &create_rep.recovery_path).unwrap();
-    assert!(rep.verified_blake3_ok);
-    assert!(rep.repaired_shards >= 1);
+    let rep = par2::repair_par2(&create_rep.index_path, None, &cancel, None).unwrap();
+    assert_eq!(rep.repaired_files, 1);
+    assert!(rep.reconstructed_slices >= 1);
 
     let repaired_hash = hash::compute_file_hashes(&arc, None).unwrap().blake3;
     assert_eq!(orig_hash, repaired_hash);

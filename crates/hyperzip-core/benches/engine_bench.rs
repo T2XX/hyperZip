@@ -1,4 +1,4 @@
-//! Criterion performance benchmark suite for HyperZip V2.0 (PRD Section 6.1).
+//! Criterion performance benchmark suite for HyperZip  (PRD Section 6.1).
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use hyperzip_core::hash;
@@ -18,7 +18,7 @@ fn bench_parallel_zip_extract(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let body = "HyperZip V2.0 Benchmark File Content!\n".repeat(100);
+    let body = "HyperZip  Benchmark File Content!\n".repeat(100);
     for i in 0..300 {
         std::fs::write(src.join(format!("f_{i:04}.txt")), &body).unwrap();
     }

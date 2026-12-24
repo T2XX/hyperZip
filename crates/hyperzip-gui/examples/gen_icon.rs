@@ -1,4 +1,4 @@
-//! Generates crisp 4x-supersampled Fluent-style HyperZip V2.0 application icons:
+//! Generates crisp 4x-supersampled Fluent-style HyperZip application icons:
 //! - `assets/hyperzip.png` (512x512 RGBA)
 //! - `assets/hyperzip.ico` (multi-resolution Windows ICO: 16, 24, 32, 48, 64, 128, 256 px)
 

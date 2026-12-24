@@ -86,6 +86,41 @@ impl PasswordVault {
         Ok(id)
     }
 
+    /// Update an entry's label and optionally replace its encrypted password.
+    /// When `new_password` is `None` or empty, the existing encrypted password is kept.
+    pub fn update(
+        &mut self,
+        id: u64,
+        label: impl Into<String>,
+        new_password: Option<&str>,
+    ) -> HyperResult<bool> {
+        let Some(item) = self.data.items.iter_mut().find(|i| i.id == id) else {
+            return Ok(false);
+        };
+        item.label = label.into();
+        if let Some(pw) = new_password.filter(|s| !s.is_empty()) {
+            let cipher = hyperzip_win::dpapi::dpapi_protect(pw.as_bytes(), VAULT_ENTROPY)?;
+            item.cipher_hex = hex::encode(cipher);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Decrypt and return a single stored password by ID wrapped in `Zeroizing<String>`.
+    pub fn get_password(&self, id: u64) -> HyperResult<Option<Zeroizing<String>>> {
+        let Some(item) = self.data.items.iter().find(|i| i.id == id) else {
+            return Ok(None);
+        };
+        let cipher = hex::decode(&item.cipher_hex).map_err(|e| {
+            crate::error::HyperError::InvalidArgument(format!("Invalid vault cipher hex: {e}"))
+        })?;
+        let plain = hyperzip_win::dpapi::dpapi_unprotect(&cipher, VAULT_ENTROPY)?;
+        let s = String::from_utf8(plain.to_vec()).map_err(|e| {
+            crate::error::HyperError::InvalidArgument(format!("Invalid vault password UTF-8: {e}"))
+        })?;
+        Ok(Some(Zeroizing::new(s)))
+    }
+
     /// Remove a password entry by its numeric ID.
     pub fn remove(&mut self, id: u64) -> HyperResult<bool> {
         let before = self.data.items.len();
@@ -124,6 +159,25 @@ impl PasswordVault {
             }
         }
         out
+    }
+
+    /// Verify user identity via Windows Hello (fingerprint / face / PIN) before accessing vault secrets.
+    pub fn verify_with_windows_hello(reason: &str) -> HyperResult<()> {
+        match hyperzip_win::hello::verify_windows_hello(reason)? {
+            hyperzip_win::hello::HelloStatus::Verified => Ok(()),
+            hyperzip_win::hello::HelloStatus::Cancelled => {
+                Err(crate::error::HyperError::WindowsHelloRequired)
+            }
+            hyperzip_win::hello::HelloStatus::Unavailable(msg)
+            | hyperzip_win::hello::HelloStatus::Failed(msg) => {
+                Err(crate::error::HyperError::WindowsHelloFailed(msg))
+            }
+        }
+    }
+
+    /// Check whether Windows Hello / native credential verification is available.
+    pub fn is_windows_hello_available() -> bool {
+        hyperzip_win::hello::is_windows_hello_available()
     }
 
     fn save(&self) -> HyperResult<()> {

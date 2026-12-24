@@ -1,4 +1,4 @@
-# Winget package manifest template for HyperZip V2.0 (PRD Section 4.5)
+# Winget package manifest template for HyperZip (PRD Section 4.5)
 PackageIdentifier: HyperZip.HyperZip
 PackageVersion: 2.0.0
 PackageLocale: zh-CN

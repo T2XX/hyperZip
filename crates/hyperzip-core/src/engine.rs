@@ -1,14 +1,14 @@
 //! High-level unified facade (`HyperEngine`) orchestrating all formats,
 //! Smart Store, Smart Extract, Security Shield, DPAPI Password Vault,
-//! Split Volumes, and Reed-Solomon Recovery Records.
+//! Split Volumes, and PAR2 Recovery Sets.
 
 use crate::encoding::EncodingChoice;
 use crate::error::{HyperError, HyperResult};
 use crate::formats::{
-    readonly_archives, readonly_images, resolve_smart_extract_dir, sevenz_engine, tar_stream,
-    zip_engine,
+    installer, readonly_archives, readonly_images, resolve_smart_extract_dir, sevenz_engine,
+    tar_stream, zip_engine,
 };
-use crate::recovery::{self, default_recovery_path};
+use crate::par2::{self, default_par2_path};
 use crate::smart::InputFile;
 use crate::split;
 use crate::types::{
@@ -18,8 +18,117 @@ use crate::types::{
 use crate::vault::PasswordVault;
 use std::path::{Path, PathBuf};
 
+/// Simple case-insensitive glob matching supporting `*` and `?` wildcards.
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Check whether an archive-relative path matches any user-specified exclude pattern.
+///
+/// Supported forms (case-insensitive on Windows):
+/// - Directory / segment name: `target`, `target/`, `node_modules/`, `.git`
+/// - Extension / wildcard glob: `*.tmp`, `*.log`, `build-*`
+/// - Relative path glob: `src/*/cache`
+pub fn should_exclude_path(archive_path: &str, is_dir: bool, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let norm = archive_path.replace('\\', "/");
+    let norm_trimmed = norm.trim_matches('/');
+    if norm_trimmed.is_empty() {
+        return false;
+    }
+    let file_name = norm_trimmed.rsplit('/').next().unwrap_or(norm_trimmed);
+
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pat_norm = trimmed.replace('\\', "/");
+        let dir_only = pat_norm.ends_with('/');
+        let pat = pat_norm.trim_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if dir_only && !is_dir && !norm_trimmed.contains('/') {
+            continue;
+        }
+
+        if pat.contains('/') {
+            // Path-level pattern: match full relative path or prefix.
+            if simple_glob_match(pat, norm_trimmed)
+                || norm_trimmed
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", pat.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        } else if pat.contains('*') || pat.contains('?') {
+            if simple_glob_match(pat, file_name) {
+                return true;
+            }
+            if !dir_only && norm_trimmed.split('/').any(|seg| simple_glob_match(pat, seg)) {
+                return true;
+            }
+        } else {
+            // Segment name match (matches `target` or `target/` anywhere in the tree).
+            if dir_only {
+                let segments: Vec<&str> = norm_trimmed.split('/').collect();
+                let check_slice = if is_dir {
+                    &segments[..]
+                } else {
+                    &segments[..segments.len().saturating_sub(1)]
+                };
+                if check_slice.iter().any(|seg| seg.eq_ignore_ascii_case(pat)) {
+                    return true;
+                }
+            } else if norm_trimmed
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(pat))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Collect input files & directories recursively into normalized `InputFile` entries.
 pub fn collect_input_files(inputs: &[PathBuf]) -> HyperResult<Vec<InputFile>> {
+    collect_input_files_with_excludes(inputs, &[])
+}
+
+/// Collect input files & directories recursively while pruning excluded directories
+/// during `WalkDir` traversal so huge build caches (e.g. `target/`, `node_modules/`)
+/// are never even scanned.
+pub fn collect_input_files_with_excludes(
+    inputs: &[PathBuf],
+    exclude_patterns: &[String],
+) -> HyperResult<Vec<InputFile>> {
     let mut files = Vec::new();
     for input in inputs {
         if !input.exists() {
@@ -35,6 +144,9 @@ pub fn collect_input_files(inputs: &[PathBuf]) -> HyperResult<Vec<InputFile>> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("file")
                 .to_string();
+            if should_exclude_path(&name, false, exclude_patterns) {
+                continue;
+            }
             let size = input.metadata()?.len();
             files.push(InputFile {
                 disk_path: input.clone(),
@@ -43,7 +155,22 @@ pub fn collect_input_files(inputs: &[PathBuf]) -> HyperResult<Vec<InputFile>> {
                 is_dir: false,
             });
         } else if input.is_dir() {
-            for entry in walkdir::WalkDir::new(input).into_iter() {
+            let walker = walkdir::WalkDir::new(input).into_iter().filter_entry(|e| {
+                if exclude_patterns.is_empty() {
+                    return true;
+                }
+                let rel = e
+                    .path()
+                    .strip_prefix(base_parent)
+                    .unwrap_or(e.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.is_empty() {
+                    return true;
+                }
+                !should_exclude_path(&rel, e.file_type().is_dir(), exclude_patterns)
+            });
+            for entry in walker {
                 let entry = entry.map_err(|e| {
                     HyperError::Io(std::io::Error::new(
                         std::io::ErrorKind::Other,
@@ -114,7 +241,7 @@ pub struct CompressReport {
     pub elapsed_ms: u64,
 }
 
-/// Unified HyperZip V2.0 engine facade.
+/// Unified .0 engine facade.
 pub struct HyperEngine;
 
 impl HyperEngine {
@@ -150,13 +277,17 @@ impl HyperEngine {
             ArchiveFormat::Vhd | ArchiveFormat::Vhdx => {
                 readonly_images::list_vhd_or_vhdx(archive_path, format)
             }
+            ArchiveFormat::Msi => installer::list_msi(archive_path),
+            ArchiveFormat::Sfx => installer::list_sfx(archive_path, encoding, &passwords),
+            ArchiveFormat::Nsis => installer::list_nsis(archive_path),
+            ArchiveFormat::Inno => installer::list_inno(archive_path),
             _ => Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         }
     }
 
     /// Compress files/folders into any writable format (`.zip`, `.7z`, `.tar`, `.tar.zst`, `.tar.gz`,
     /// `.tar.xz`, `.tar.bz2`, `.gz`, `.zst`, `.xz`, `.bz2`), with optional split volumes and
-    /// Reed-Solomon `.hrr` recovery record.
+    /// PAR2 recovery set.
     pub fn compress(
         output_path: &Path,
         inputs: &[PathBuf],
@@ -176,7 +307,10 @@ impl HyperEngine {
             return Err(HyperError::ReadOnlyFormat(format.display_name().to_string()));
         }
 
-        let files = collect_input_files(inputs)?;
+        let mut files = collect_input_files_with_excludes(inputs, &opts.exclude_patterns)?;
+        if opts.privacy_mode {
+            files.retain(|f| !crate::security::is_os_junk_file(&f.archive_path));
+        }
         let total_input_bytes: u64 = files.iter().map(|f| f.size).sum();
         let input_count = files.len();
 
@@ -195,18 +329,6 @@ impl HyperEngine {
             }
         };
 
-        // Optional Reed-Solomon recovery record
-        let recovery_record = if let Some(pct) = opts.recovery_percent {
-            if pct > 0 {
-                let rep = recovery::create_recovery_record(output_path, pct, None)?;
-                Some(rep.recovery_path)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         // Optional split volumes
         let volumes = if let Some(vol_size) = opts.split_volume_size {
             if vol_size > 0 && archive_bytes > vol_size {
@@ -217,6 +339,37 @@ impl HyperEngine {
         } else {
             vec![output_path.to_path_buf()]
         };
+
+        // Optional PAR2 recovery set (protects the archive or its split volumes)
+        let recovery_record = if let Some(pct) = opts.recovery_percent {
+            if pct > 0 {
+                let index = default_par2_path(&volumes[0]);
+                let popts = par2::Par2CreateOptions {
+                    redundancy_percent: pct.clamp(1, 100),
+                    ..Default::default()
+                };
+                let rep = par2::create_par2(&volumes, &index, &popts, cancel, progress)?;
+                Some(rep.index_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Optional delete source files after successful archiving
+        if opts.delete_sources_after_compress {
+            for input in inputs {
+                if !input.exists() {
+                    continue;
+                }
+                if input.is_dir() {
+                    let _ = std::fs::remove_dir_all(input);
+                } else {
+                    let _ = std::fs::remove_file(input);
+                }
+            }
+        }
 
         Ok(CompressReport {
             output_path: output_path.to_path_buf(),
@@ -242,6 +395,16 @@ impl HyperEngine {
         let format = ArchiveFormat::detect(archive_path).ok_or_else(|| {
             HyperError::UnsupportedFormat(archive_path.display().to_string())
         })?;
+
+        // Optional Windows Defender pre-extraction scan (`MpCmdRun.exe`)
+        if opts.security.defender_scan_before_extract && !opts.security.skip_defender_protection {
+            if let hyperzip_win::av_scan::ScanVerdict::Malicious { detail } =
+                hyperzip_win::av_scan::scan_file_defender(archive_path)
+            {
+                return Err(HyperError::ThreatDetected(detail));
+            }
+        }
+
         let passwords = gather_candidate_passwords(opts.password.as_deref(), opts.use_password_vault);
 
         // Smart Extract: decide whether to create a dedicated subfolder
@@ -330,10 +493,67 @@ impl HyperEngine {
                 opts,
                 cancel,
             )?,
+            ArchiveFormat::Msi => {
+                installer::extract_msi(archive_path, &effective_dest, opts, cancel)?
+            }
+            ArchiveFormat::Sfx => {
+                installer::extract_sfx(archive_path, &effective_dest, opts, &passwords, cancel)?
+            }
+            ArchiveFormat::Nsis => {
+                installer::extract_nsis(archive_path, &effective_dest, opts, cancel)?
+            }
+            ArchiveFormat::Inno => {
+                installer::extract_inno(archive_path, &effective_dest, opts, cancel)?
+            }
             _ => return Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         };
 
         report.smart_subfolder_created = created_smart_sub;
+
+        // Propagate Mark of the Web (`:Zone.Identifier`) from source archive to every extracted file
+        if opts.security.propagate_motw {
+            if let Ok(Some(zone)) = hyperzip_win::motw::read_zone_identifier(archive_path) {
+                let mut motw_count = 0usize;
+                for entry in walkdir::WalkDir::new(&effective_dest).into_iter().flatten() {
+                    if entry.file_type().is_file() {
+                        if let Ok(true) = hyperzip_win::motw::write_zone_identifier(entry.path(), &zone) {
+                            motw_count += 1;
+                        }
+                    }
+                }
+                if motw_count > 0 && zone.is_untrusted_origin() {
+                    report.warnings.push(format!(
+                        "MotW (ZoneId={}) propagated to {} extracted file(s)",
+                        zone.zone_id().unwrap_or(3),
+                        motw_count
+                    ));
+                }
+            }
+        }
+
+        // Optional AMSI in-memory scan for small/medium extracted files when enabled
+        if opts.security.amsi_scan_enabled {
+            const MAX_AMSI_SCAN_FILE: u64 = 16 * 1024 * 1024; // 16 MiB cap per file
+            for entry in walkdir::WalkDir::new(&effective_dest).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() == 0 || meta.len() > MAX_AMSI_SCAN_FILE {
+                    continue;
+                }
+                if let Ok(buf) = std::fs::read(entry.path()) {
+                    let name = entry.path().to_string_lossy();
+                    if let hyperzip_win::av_scan::ScanVerdict::Malicious { detail } =
+                        hyperzip_win::av_scan::scan_buffer_amsi(&name, &buf)
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                        return Err(HyperError::ThreatDetected(detail));
+                    }
+                }
+            }
+        }
+
         Ok(report)
     }
 
@@ -402,6 +622,14 @@ impl HyperEngine {
             ArchiveFormat::Vhd | ArchiveFormat::Vhdx => {
                 readonly_images::read_vhd_entry_bytes(archive_path, format, &entry.path, max_bytes)
             }
+            ArchiveFormat::Msi => {
+                installer::read_msi_entry_bytes(archive_path, &entry.path, max_bytes)
+            }
+            ArchiveFormat::Sfx => {
+                installer::read_sfx_entry_bytes(archive_path, entry, &passwords, max_bytes)
+            }
+            ArchiveFormat::Nsis => installer::read_nsis_entry_bytes(archive_path, &entry.path, max_bytes),
+            ArchiveFormat::Inno => installer::read_inno_entry_bytes(archive_path, &entry.path, max_bytes),
             _ => Err(HyperError::UnsupportedFormat(format!("{:?}", format))),
         }
     }
@@ -415,6 +643,16 @@ impl HyperEngine {
         let format = ArchiveFormat::detect(archive_path).ok_or_else(|| {
             HyperError::UnsupportedFormat(archive_path.display().to_string())
         })?;
+
+        // Optional Windows Defender pre-extraction scan (`MpCmdRun.exe`)
+        if opts.security.defender_scan_before_extract && !opts.security.skip_defender_protection {
+            if let hyperzip_win::av_scan::ScanVerdict::Malicious { detail } =
+                hyperzip_win::av_scan::scan_file_defender(archive_path)
+            {
+                return Err(HyperError::ThreatDetected(detail));
+            }
+        }
+
         let passwords = gather_candidate_passwords(opts.password.as_deref(), opts.use_password_vault);
 
         match format {
@@ -455,7 +693,7 @@ impl HyperEngine {
         let format = ArchiveFormat::detect(archive_path).ok_or_else(|| {
             HyperError::UnsupportedFormat(archive_path.display().to_string())
         })?;
-        let add_files = collect_input_files(add_inputs)?;
+        let add_files = collect_input_files_with_excludes(add_inputs, &opts.exclude_patterns)?;
         let passwords = gather_candidate_passwords(explicit_password, use_vault);
 
         match format {
@@ -483,7 +721,7 @@ impl HyperEngine {
     }
 
     /// Repair a damaged archive:
-    /// 1. If a `.hrr` Reed-Solomon recovery record exists, reconstruct damaged bytes mathematically first!
+    /// 1. If a sibling `.par2` recovery set exists, reconstruct damaged bytes mathematically first.
     /// 2. Otherwise (or for damaged ZIP), run raw `PK\x03\x04` local header salvage into `output_dir`.
     pub fn repair(
         archive_path: &Path,
@@ -492,15 +730,22 @@ impl HyperEngine {
         cancel: &CancelToken,
     ) -> HyperResult<RepairReport> {
         let start = std::time::Instant::now();
-        let hrr = default_recovery_path(archive_path);
-        if hrr.exists() {
-            if let Ok(rep) = recovery::repair_with_recovery_record(archive_path, &hrr) {
+        if par2::has_par2_set(archive_path) {
+            let index = default_par2_path(archive_path);
+            let par2_path = if index.exists() {
+                index
+            } else {
+                archive_path.to_path_buf()
+            };
+            if let Ok(rep) = par2::repair_par2(&par2_path, None, cancel, None) {
                 return Ok(RepairReport {
                     source_archive: archive_path.to_path_buf(),
                     output_path: archive_path.to_path_buf(),
-                    recovered_entries: rep.repaired_shards,
+                    recovered_entries: rep.repaired_files,
                     corrupted_entries: Vec::new(),
-                    total_recovered_bytes: std::fs::metadata(archive_path)?.len(),
+                    total_recovered_bytes: std::fs::metadata(archive_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0),
                     used_recovery_record: true,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 });
@@ -509,5 +754,34 @@ impl HyperEngine {
 
         // Fall back to raw ZIP local-header scavenger
         zip_engine::salvage_damaged_zip(archive_path, output_dir, opts, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_exclude_path;
+
+    #[test]
+    fn exclude_patterns_match_dirs_globs_and_case() {
+        let patterns = vec![
+            "target/".to_string(),
+            "node_modules".to_string(),
+            ".git/".to_string(),
+            "*.tmp".to_string(),
+            "*.LOG".to_string(),
+        ];
+
+        assert!(should_exclude_path("project/target", true, &patterns));
+        assert!(should_exclude_path("project/target/debug/app.exe", false, &patterns));
+        assert!(should_exclude_path("project/TARGET", true, &patterns));
+        assert!(should_exclude_path("web/node_modules", true, &patterns));
+        assert!(should_exclude_path("web/node_modules/pkg/index.js", false, &patterns));
+        assert!(should_exclude_path("repo/.git", true, &patterns));
+        assert!(should_exclude_path("repo/cache.tmp", false, &patterns));
+        assert!(should_exclude_path("repo/debug.log", false, &patterns));
+
+        assert!(!should_exclude_path("project/src/main.rs", false, &patterns));
+        assert!(!should_exclude_path("project/target.txt", false, &patterns));
+        assert!(!should_exclude_path("project/my_target/file.rs", false, &patterns));
     }
 }

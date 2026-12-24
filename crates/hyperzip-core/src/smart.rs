@@ -32,8 +32,10 @@ pub struct InputFile {
 /// Checks extension, magic header bytes, and Shannon entropy of a 4KB sample.
 pub fn should_smart_store(path: &Path, sample: Option<&[u8]>) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if INCOMPRESSIBLE_EXTENSIONS.contains(&lower.as_str()) {
+        if INCOMPRESSIBLE_EXTENSIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+        {
             return true;
         }
     }

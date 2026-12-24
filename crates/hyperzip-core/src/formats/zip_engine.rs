@@ -2,6 +2,7 @@
 //! - Full R/W support (Store, Deflate via zlib-rs SIMD, Zstd, BZip2)
 //! - AES-256 encryption & archive comments
 //! - Custom `memmap2` + Rayon Central Directory parallel extractor (4x-8x small-file speedup)
+//! - Large zstd files compressed chunk-parallel on a Rayon pool (independent standard frames)
 //! - In-place archive add/delete/update
 //! - Raw `PK\x03\x04` local header salvager for damaged ZIP recovery
 
@@ -9,17 +10,18 @@ use crate::encoding::{decode_filename, detect_filenames_encoding, EncodingChoice
 use crate::error::{HyperError, HyperResult};
 use crate::scheduler::build_hybrid_thread_pool;
 use crate::security::{sanitize_archive_path, ZipBombGuard};
-use crate::smart::{should_smart_store_file, InputFile};
+use crate::smart::{should_smart_store, InputFile};
 use crate::split::MultiVolumeReader;
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CodecChoice, CompressOptions,
     CompressionPreset, CorruptEntryReport, ExtractOptions, ExtractReport, FaultPolicy,
+    OverwritePolicy, auto_rename_path_avoiding,
     ProgressCallback, ProgressEvent, RepairReport, TestReport,
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Cursor, Read, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,9 +29,42 @@ use std::time::Instant;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// Resolve ZIP compression method & level from `CompressOptions` + optional Smart Store check.
-fn resolve_zip_method(opts: &CompressOptions, file_path: &Path) -> (CompressionMethod, Option<i64>) {
-    if opts.smart_store && should_smart_store_file(file_path) {
+/// Read a file or directory's local modification timestamp as a `zip::DateTime`.
+/// Standard ZIP DOS timestamps store local time (1980–2107, 2-second granularity).
+/// Falls back to `zip::DateTime::default()` if metadata is unavailable or invalid.
+fn fs_modified_to_zip_datetime(path: &Path) -> zip::DateTime {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return zip::DateTime::default();
+    };
+    let Ok(sys_time) = meta.modified() else {
+        return zip::DateTime::default();
+    };
+    let local_dt: chrono::DateTime<chrono::Local> = sys_time.into();
+    let naive = local_dt.naive_local();
+    use chrono::{Datelike, Timelike};
+    let year = naive.year().clamp(1980, 2107) as u16;
+    zip::DateTime::from_date_and_time(
+        year,
+        naive.month() as u8,
+        naive.day() as u8,
+        naive.hour() as u8,
+        naive.minute() as u8,
+        naive.second() as u8,
+    )
+    .unwrap_or_else(|_| zip::DateTime::default())
+}
+
+/// Resolve ZIP compression method & level from `CompressOptions` + optional in-memory Smart Store sample.
+/// Using an already-read sample avoids opening and reading every file twice on disk.
+fn resolve_zip_method(
+    opts: &CompressOptions,
+    file_path: &Path,
+    sample: Option<&[u8]>,
+) -> (CompressionMethod, Option<i64>) {
+    if opts.codec == CodecChoice::Store {
+        return (CompressionMethod::Stored, None);
+    }
+    if opts.smart_store && should_smart_store(file_path, sample) {
         return (CompressionMethod::Stored, None);
     }
 
@@ -191,13 +226,313 @@ pub fn list_zip(
         detected_encoding: detected.name().to_string(),
         is_split: vol_count > 1,
         volume_count: vol_count,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
 
     Ok((info, entries))
 }
 
+/// Maximum single-file size eligible for in-memory parallel batch compression.
+const PARALLEL_ZIP_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum cumulative raw bytes per parallel batch (bounds peak memory).
+const PARALLEL_ZIP_BATCH_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of entries per parallel batch.
+const PARALLEL_ZIP_BATCH_FILES: usize = 64;
+
+/// Minimum file size for the multi-threaded zstd fast path (matches the small-file
+/// parallel batch cutoff, so every "large" zstd file uses the chunk-parallel path).
+const LARGE_FILE_MT_ZSTD_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chunk size for the parallel zstd fast path: each chunk becomes an independent
+/// standard zstd frame. Memory bound ≈ 2 × workers × this value.
+const MT_ZSTD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Compress a single file into a standalone 1-entry ZIP buffer in memory.
+/// The main writer thread merges it via `raw_copy_file` with zero recompression.
+fn compress_single_zip_chunk(
+    item: &InputFile,
+    arc_name: &str,
+    opts: &CompressOptions,
+    cancel: &CancelToken,
+) -> HyperResult<(String, u64, Vec<u8>)> {
+    cancel.check()?;
+    let mut src = File::open(&item.disk_path)?;
+    let mut raw_data = Vec::with_capacity(item.size.min(PARALLEL_ZIP_MAX_FILE_BYTES) as usize);
+    src.read_to_end(&mut raw_data)?;
+
+    let sample = if opts.smart_store && opts.codec != CodecChoice::Store && !raw_data.is_empty() {
+        Some(&raw_data[..raw_data.len().min(4096)])
+    } else {
+        None
+    };
+    let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+
+    let mut fopts = zip::write::FileOptions::<'_, zip::write::ExtendedFileOptions>::default()
+        .compression_method(method)
+        .large_file(raw_data.len() as u64 >= 0xFFFF_FFFF);
+    if opts.privacy_mode {
+        fopts = fopts
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(0o644);
+    } else {
+        fopts = fopts.last_modified_time(fs_modified_to_zip_datetime(&item.disk_path));
+    }
+    if let Some(lv) = level {
+        fopts = fopts.compression_level(Some(lv));
+    }
+
+    let mut tmp_writer = ZipWriter::new(Cursor::new(Vec::with_capacity(raw_data.len() / 2 + 128)));
+    tmp_writer
+        .start_file(arc_name, fopts)
+        .map_err(|e| HyperError::Codec(format!("ZIP parallel start_file failed: {e}")))?;
+    tmp_writer.write_all(&raw_data)?;
+    let cursor = tmp_writer
+        .finish()
+        .map_err(|e| HyperError::Codec(format!("ZIP parallel finish failed: {e}")))?;
+    Ok((arc_name.to_string(), raw_data.len() as u64, cursor.into_inner()))
+}
+
+/// Flush a batch of parallel-eligible entries: compress in parallel across the hybrid P/E-core
+/// Rayon pool, then commit sequentially into `writer` via `raw_copy_file` (zero recompression).
+fn flush_parallel_zip_batch(
+    batch: &mut Vec<(usize, &InputFile, String)>,
+    writer: &mut ZipWriter<BufWriter<File>>,
+    pool: &rayon::ThreadPool,
+    opts: &CompressOptions,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+    start: &Instant,
+    total_entries: usize,
+    total_bytes: u64,
+    processed_bytes: &mut u64,
+) -> HyperResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let results: Vec<HyperResult<(usize, String, u64, Vec<u8>)>> = pool.install(|| {
+        batch
+            .par_iter()
+            .map(|(idx, item, arc_name)| {
+                let (name, size, chunk) = compress_single_zip_chunk(item, arc_name, opts, cancel)?;
+                Ok((*idx, name, size, chunk))
+            })
+            .collect()
+    });
+    batch.clear();
+
+    for res in results {
+        cancel.check()?;
+        let (idx, arc_name, item_size, chunk) = res?;
+        let mut tmp_arc = ZipArchive::new(Cursor::new(chunk))
+            .map_err(|e| HyperError::Codec(format!("ZIP parallel chunk read failed: {e}")))?;
+        let raw = tmp_arc
+            .by_index_raw(0)
+            .map_err(|e| HyperError::Codec(format!("ZIP parallel chunk entry failed: {e}")))?;
+        writer
+            .raw_copy_file(raw)
+            .map_err(|e| HyperError::Codec(format!("ZIP raw_copy_file failed: {e}")))?;
+        *processed_bytes += item_size;
+
+        if let Some(cb) = progress {
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            cb(ProgressEvent {
+                stage: "compress".to_string(),
+                current_item: arc_name,
+                processed_entries: idx + 1,
+                total_entries,
+                processed_bytes: *processed_bytes,
+                total_bytes,
+                speed_bytes_per_sec: (*processed_bytes as f64) / elapsed,
+                percent: if total_bytes > 0 {
+                    (*processed_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                } else {
+                    ((idx + 1) as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
+                },
+                current_volume: 0,
+                total_volumes: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Compress one large file in parallel by splitting it into fixed-size chunks,
+/// compressing each chunk as an independent standard Zstd frame on a Rayon pool
+/// (batches bounded in memory), and concatenating the frames in order. The
+/// concatenated stream is packaged inside a minimal hand-written single-entry
+/// temp ZIP so the main writer can merge it via `raw_copy_file` with zero
+/// recompression.
+///
+/// Compatibility note: the entry is a multi-frame zstd stream — decoders built on
+/// the zstd crate (ourselves, `zstd` CLI) read concatenated frames continuously.
+/// Use the Deflate codec when strict third-party compatibility matters.
+///
+/// ZIP64 is intentionally not emitted: eligibility caps inputs below 4 GiB so all
+/// size fields stay u32 (larger files fall back to the single-threaded stream).
+#[allow(clippy::too_many_arguments)]
+fn write_mt_zstd_temp_zip(
+    tmp: &tempfile::NamedTempFile,
+    item: &InputFile,
+    arc_name: &str,
+    level: i64,
+    threads: u32,
+    core_mode: hyperzip_win::cpu::CoreMode,
+    privacy_mode: bool,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+    start: Instant,
+    entry_index: usize,
+    total_entries: usize,
+    base_processed_bytes: u64,
+    total_bytes: u64,
+) -> HyperResult<()> {
+    let name = arc_name.as_bytes();
+    let (dos_time, dos_date) = if privacy_mode {
+        (0u16, 0u16)
+    } else {
+        let dt = fs_modified_to_zip_datetime(&item.disk_path);
+        let t = ((dt.hour() as u16) << 11)
+            | ((dt.minute() as u16) << 5)
+            | (dt.second() as u16 / 2);
+        let d = ((dt.year().saturating_sub(1980) as u16) << 9)
+            | ((dt.month() as u16) << 5)
+            | dt.day() as u16;
+        (t, d)
+    };
+
+    // Local file header (method 93 = Zstd, sizes patched after compression).
+    let mut local = Vec::with_capacity(30 + name.len());
+    local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    local.extend_from_slice(&45u16.to_le_bytes()); // version needed 4.5 (zstd)
+    local.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+    local.extend_from_slice(&93u16.to_le_bytes());
+    local.extend_from_slice(&dos_time.to_le_bytes());
+    local.extend_from_slice(&dos_date.to_le_bytes());
+    local.extend_from_slice(&0u32.to_le_bytes()); // crc32 placeholder @14
+    local.extend_from_slice(&0u32.to_le_bytes()); // compressed size placeholder @18
+    local.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size placeholder @22
+    local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    local.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    local.extend_from_slice(name);
+
+    let mut f = tmp.as_file();
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&local)?;
+
+    // Rayon-batched chunk compression: read a batch serially (computing the entry
+    // CRC32 over raw bytes), compress its chunks in parallel as independent frames,
+    // then write them in order. Bounded to ~2 × workers × MT_ZSTD_CHUNK_BYTES.
+    let mut src = File::open(&item.disk_path)?;
+    let n_chunks = item.size.div_ceil(MT_ZSTD_CHUNK_BYTES as u64) as usize;
+    let workers = (threads as usize).clamp(1, 8).min(n_chunks).max(1);
+    let pool = build_hybrid_thread_pool(Some(workers), core_mode)?;
+    let lv = level.clamp(1, 22) as i32;
+
+    let mut crc = crc32fast::Hasher::new();
+    let mut last_emit = None::<Instant>;
+    let mut file_read = 0u64;
+    let mut comp_size = 0u64;
+    let mut next_chunk = 0usize;
+    while next_chunk < n_chunks {
+        cancel.check()?;
+        let batch = workers.min(n_chunks - next_chunk);
+        let mut inputs = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            let mut chunk = vec![0u8; MT_ZSTD_CHUNK_BYTES];
+            let mut filled = 0usize;
+            while filled < chunk.len() {
+                let n = src.read(&mut chunk[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+                crc.update(&chunk[filled - n..filled]);
+                file_read += n as u64;
+            }
+            chunk.truncate(filled);
+            inputs.push(chunk);
+            crate::progress::emit_streaming_progress(
+                progress,
+                &mut last_emit,
+                "compress",
+                arc_name,
+                entry_index,
+                total_entries,
+                base_processed_bytes.saturating_add(file_read),
+                total_bytes,
+                start,
+            );
+        }
+        let compressed: Vec<HyperResult<Vec<u8>>> = pool.install(|| {
+            inputs
+                .par_iter()
+                .map(|c| {
+                    zstd::bulk::compress(c, lv)
+                        .map_err(|e| HyperError::Codec(format!("zstd chunk failed: {e}")))
+                })
+                .collect()
+        });
+        for c in compressed {
+            let bytes = c?;
+            f.write_all(&bytes)?;
+            comp_size += bytes.len() as u64;
+        }
+        next_chunk += batch;
+    }
+    drop(src);
+
+    let crc_val = crc.finalize();
+
+    // Patch crc/sizes into the local header.
+    let mut patch = [0u8; 12];
+    patch[0..4].copy_from_slice(&crc_val.to_le_bytes());
+    patch[4..8].copy_from_slice(&(comp_size as u32).to_le_bytes());
+    patch[8..12].copy_from_slice(&(file_read as u32).to_le_bytes());
+    f.seek(SeekFrom::Start(14))?;
+    f.write_all(&patch)?;
+
+    // Central directory + EOCD for the single entry.
+    f.seek(SeekFrom::End(0))?;
+    let cd_offset = f.stream_position()?;
+    let mut cd = Vec::with_capacity(46 + name.len());
+    cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cd.extend_from_slice(&45u16.to_le_bytes()); // version made by
+    cd.extend_from_slice(&45u16.to_le_bytes()); // version needed
+    cd.extend_from_slice(&0x0800u16.to_le_bytes());
+    cd.extend_from_slice(&93u16.to_le_bytes());
+    cd.extend_from_slice(&dos_time.to_le_bytes());
+    cd.extend_from_slice(&dos_date.to_le_bytes());
+    cd.extend_from_slice(&crc_val.to_le_bytes());
+    cd.extend_from_slice(&(comp_size as u32).to_le_bytes());
+    cd.extend_from_slice(&(file_read as u32).to_le_bytes());
+    cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+    cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    cd.extend_from_slice(name);
+    let cd_size = cd.len() as u32;
+    f.write_all(&cd)?;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&(cd_offset as u32).to_le_bytes());
+    f.write_all(&eocd)?;
+    f.flush()?;
+    Ok(())
+}
+
 /// Create a new `.zip` archive from collected `InputFile`s.
+///
+/// Uses a bounded-memory hybrid P/E-core Rayon pool to compress batches of small/medium
+/// files in parallel, then merges them sequentially via `raw_copy_file` with zero
+/// recompression. Large zstd files (16 MiB..4 GiB) are split into 8 MiB chunks
+/// compressed in parallel as independent standard frames; other large files and
+/// encrypted entries stream directly through a 1 MiB `BufWriter`.
 pub fn create_zip(
     output_path: &Path,
     files: &[InputFile],
@@ -212,7 +547,7 @@ pub fn create_zip(
         }
     }
     let out_file = File::create(output_path)?;
-    let mut writer = ZipWriter::new(out_file);
+    let mut writer = ZipWriter::new(BufWriter::with_capacity(1024 * 1024, out_file));
 
     if let Some(ref c) = opts.comment {
         writer.set_comment(c.as_str());
@@ -223,49 +558,218 @@ pub fn create_zip(
     let mut processed_bytes = 0u64;
     let mut io_buf = vec![0u8; 512 * 1024];
 
+    let has_password = opts.password.as_deref().is_some_and(|p| !p.is_empty());
+    let file_count = files.iter().filter(|f| !f.is_dir).count();
+    let parallel_pool = if !has_password && file_count >= 4 {
+        build_hybrid_thread_pool(opts.threads, opts.core_mode).ok()
+    } else {
+        None
+    };
+    let mt_threads: u32 = opts
+        .threads
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .clamp(1, 64) as u32;
+    let mut batch: Vec<(usize, &InputFile, String)> = Vec::with_capacity(PARALLEL_ZIP_BATCH_FILES);
+    let mut batch_bytes = 0u64;
+
     for (idx, item) in files.iter().enumerate() {
         cancel.check()?;
         let arc_name = item.archive_path.replace('\\', "/");
 
         if item.is_dir {
+            if let Some(ref pool) = parallel_pool {
+                flush_parallel_zip_batch(
+                    &mut batch,
+                    &mut writer,
+                    pool,
+                    opts,
+                    cancel,
+                    progress,
+                    &start,
+                    total_entries,
+                    total_bytes,
+                    &mut processed_bytes,
+                )?;
+                batch_bytes = 0;
+            }
             let dir_name = if arc_name.ends_with('/') {
                 arc_name
             } else {
                 format!("{arc_name}/")
             };
-            let dir_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let mut dir_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            if opts.privacy_mode {
+                dir_opts = dir_opts
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o755);
+            } else {
+                dir_opts = dir_opts.last_modified_time(fs_modified_to_zip_datetime(&item.disk_path));
+            }
             writer
                 .add_directory(dir_name, dir_opts)
                 .map_err(|e| HyperError::Codec(format!("ZIP add_directory failed: {e}")))?;
             continue;
         }
 
-        let (method, level) = resolve_zip_method(opts, &item.disk_path);
-        let mut fopts = SimpleFileOptions::default()
-            .compression_method(method)
-            .large_file(item.size >= 0xFFFF_FFFF);
-        if let Some(lv) = level {
-            fopts = fopts.compression_level(Some(lv));
-        }
-        if let Some(ref pwd) = opts.password {
-            if !pwd.is_empty() {
-                fopts = fopts.with_aes_encryption(zip::AesMode::Aes256, pwd);
+        // Queue eligible small/medium files into the parallel batch.
+        if let Some(ref pool) = parallel_pool {
+            if item.size <= PARALLEL_ZIP_MAX_FILE_BYTES {
+                batch.push((idx, item, arc_name));
+                batch_bytes = batch_bytes.saturating_add(item.size);
+                if batch.len() >= PARALLEL_ZIP_BATCH_FILES || batch_bytes >= PARALLEL_ZIP_BATCH_BYTES
+                {
+                    flush_parallel_zip_batch(
+                        &mut batch,
+                        &mut writer,
+                        pool,
+                        opts,
+                        cancel,
+                        progress,
+                        &start,
+                        total_entries,
+                        total_bytes,
+                        &mut processed_bytes,
+                    )?;
+                    batch_bytes = 0;
+                }
+                continue;
+            } else {
+                flush_parallel_zip_batch(
+                    &mut batch,
+                    &mut writer,
+                    pool,
+                    opts,
+                    cancel,
+                    progress,
+                    &start,
+                    total_entries,
+                    total_bytes,
+                    &mut processed_bytes,
+                )?;
+                batch_bytes = 0;
             }
         }
 
-        writer
-            .start_file(&arc_name, fopts)
-            .map_err(|e| HyperError::Codec(format!("ZIP start_file failed: {e}")))?;
-
+        // Streaming sequential fallback for large files (>16 MiB) and encrypted entries.
         let mut src = File::open(&item.disk_path)?;
-        loop {
-            cancel.check()?;
-            let n = src.read(&mut io_buf)?;
-            if n == 0 {
-                break;
+        let first_read = if opts.smart_store && opts.codec != CodecChoice::Store {
+            src.read(&mut io_buf)?
+        } else {
+            0
+        };
+
+        let sample = if first_read > 0 {
+            Some(&io_buf[..first_read.min(4096)])
+        } else {
+            None
+        };
+        let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+
+        // Multi-threaded zstd fast path for huge files: libzstd's internal thread
+        // pool compresses into ONE standard zstd frame (fully decoder-compatible),
+        // staged in a minimal hand-written temp ZIP and merged via raw_copy_file
+        // with zero recompression.
+        let mt_zstd_eligible = opts.zip_mt_zstd
+            && !has_password
+            && method == CompressionMethod::Zstd
+            && level.is_some()
+            && item.size >= LARGE_FILE_MT_ZSTD_MIN_BYTES
+            && item.size < u32::MAX as u64
+            && mt_threads > 1;
+
+        if mt_zstd_eligible {
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mt_tmp = tempfile::Builder::new()
+                .prefix(".hzip-mt-")
+                .suffix(".zip")
+                .tempfile_in(parent)?;
+            write_mt_zstd_temp_zip(
+                &mt_tmp,
+                item,
+                &arc_name,
+                level.unwrap_or(3),
+                mt_threads,
+                opts.core_mode,
+                opts.privacy_mode,
+                cancel,
+                progress,
+                start,
+                idx + 1,
+                total_entries,
+                processed_bytes,
+                total_bytes,
+            )?;
+            let mut tmp_arc = ZipArchive::new(File::open(mt_tmp.path())?)
+                .map_err(|e| HyperError::Codec(format!("MT-Zstd temp zip open failed: {e}")))?;
+            let raw = tmp_arc
+                .by_index_raw(0)
+                .map_err(|e| HyperError::Codec(format!("MT-Zstd temp zip entry failed: {e}")))?;
+            writer
+                .raw_copy_file(raw)
+                .map_err(|e| HyperError::Codec(format!("ZIP raw_copy_file failed: {e}")))?;
+            drop(tmp_arc);
+            let _ = mt_tmp.close();
+            processed_bytes += item.size;
+        } else {
+            // Streaming sequential fallback for large files, incompressible smart-store
+            // switches, and encrypted entries.
+            let mut fopts = zip::write::FileOptions::<'_, zip::write::ExtendedFileOptions>::default()
+                .compression_method(method)
+                .large_file(item.size >= 0xFFFF_FFFF);
+            if opts.privacy_mode {
+                fopts = fopts
+                    .last_modified_time(zip::DateTime::default())
+                    .unix_permissions(0o644);
+            } else {
+                fopts = fopts.last_modified_time(fs_modified_to_zip_datetime(&item.disk_path));
             }
-            writer.write_all(&io_buf[..n])?;
-            processed_bytes += n as u64;
+            if let Some(lv) = level {
+                fopts = fopts.compression_level(Some(lv));
+            }
+            if let Some(ref pwd) = opts.password {
+                if !pwd.is_empty() {
+                    fopts = fopts.with_aes_encryption(zip::AesMode::Aes256, pwd);
+                }
+            }
+
+            writer
+                .start_file(&arc_name, fopts)
+                .map_err(|e| HyperError::Codec(format!("ZIP start_file failed: {e}")))?;
+
+            if first_read > 0 {
+                writer.write_all(&io_buf[..first_read])?;
+                processed_bytes += first_read as u64;
+            }
+            // Throttled in-loop callbacks so a single huge file shows live percent & speed
+            // instead of freezing the progress bar until the whole entry is done.
+            let mut last_stream_emit = None::<Instant>;
+            loop {
+                cancel.check()?;
+                let n = src.read(&mut io_buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&io_buf[..n])?;
+                processed_bytes += n as u64;
+                crate::progress::emit_streaming_progress(
+                    progress,
+                    &mut last_stream_emit,
+                    "compress",
+                    &arc_name,
+                    idx + 1,
+                    total_entries,
+                    processed_bytes,
+                    total_bytes,
+                    start,
+                );
+            }
         }
 
         if let Some(cb) = progress {
@@ -283,14 +787,32 @@ pub fn create_zip(
                 } else {
                     ((idx + 1) as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
                 },
+                current_volume: 0,
+                total_volumes: 0,
             });
         }
     }
 
-    let finished = writer
+    if let Some(ref pool) = parallel_pool {
+        flush_parallel_zip_batch(
+            &mut batch,
+            &mut writer,
+            pool,
+            opts,
+            cancel,
+            progress,
+            &start,
+            total_entries,
+            total_bytes,
+            &mut processed_bytes,
+        )?;
+    }
+
+    let mut finished = writer
         .finish()
         .map_err(|e| HyperError::Codec(format!("ZIP finish failed: {e}")))?;
-    Ok(finished.metadata()?.len())
+    finished.flush()?;
+    Ok(finished.get_ref().metadata()?.len())
 }
 
 /// Metadata extracted from Central Directory for zero-copy `memmap2` parallel extraction.
@@ -359,6 +881,9 @@ pub fn extract_zip(
                         let mut dirs_to_create: Vec<PathBuf> = Vec::new();
                         let mut work_items: Vec<MmapZipWorkItem> = Vec::with_capacity(za.len());
                         let mut total_bytes_expected = 0u64;
+                        let policy = OverwritePolicy::from_options(opts);
+                        let mut skipped_existing = 0usize;
+                        let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
 
                         for i in 0..za.len() {
                             cancel.check()?;
@@ -380,13 +905,27 @@ pub fn extract_zip(
                                 continue;
                             }
 
-                            let out_path = sanitize_archive_path(&decoded, dest_root, &opts.security)?;
+                            let desired = sanitize_archive_path(&decoded, dest_root, &opts.security)?;
                             guard.check_entry_header(&decoded, f.compressed_size(), f.size())?;
 
                             if f.is_dir() {
-                                dirs_to_create.push(out_path);
+                                dirs_to_create.push(desired);
                                 continue;
                             }
+                            let out_path = match policy {
+                                OverwritePolicy::Overwrite => desired,
+                                OverwritePolicy::Skip => {
+                                    if desired.exists() || reserved_paths.contains(&desired) {
+                                        skipped_existing += 1;
+                                        continue;
+                                    }
+                                    desired
+                                }
+                                OverwritePolicy::AutoRename => {
+                                    auto_rename_path_avoiding(&desired, &reserved_paths)
+                                }
+                            };
+                            reserved_paths.insert(out_path.clone());
 
                             let data_start = f.data_start() as usize;
                             let data_end = data_start.saturating_add(f.compressed_size() as usize);
@@ -437,17 +976,11 @@ pub fn extract_zip(
                             Arc::new(Mutex::new(Vec::new()));
                         let total_items = work_items.len();
                         let fault_policy = opts.fault_policy;
-                        let overwrite = opts.overwrite;
                         let mmap_slice: &[u8] = &mmap[..];
 
                         let parallel_res: HyperResult<()> = pool.install(|| {
                             work_items.par_iter().try_for_each(|item| -> HyperResult<()> {
                                 cancel.check()?;
-                                if !overwrite && item.out_path.exists() {
-                                    processed_entries.fetch_add(1, Ordering::Relaxed);
-                                    return Ok(());
-                                }
-
                                 let raw_slice = &mmap_slice[item.data_start..item.data_end];
                                 let res = extract_single_zip_slice(
                                     item,
@@ -486,6 +1019,8 @@ pub fn extract_zip(
                                                             * 100.0)
                                                             .min(100.0)
                                                     },
+                                                    current_volume: 0,
+                                                    total_volumes: 0,
                                                 });
                                             }
                                         }
@@ -526,6 +1061,7 @@ pub fn extract_zip(
                             warnings: Vec::new(),
                             elapsed_ms: start.elapsed().as_millis() as u64,
                             smart_subfolder_created: false,
+                            skipped_existing,
                         });
                     }
                 }
@@ -648,6 +1184,30 @@ fn stream_copy_guarded<R: Read, W: Write>(
     Ok(total)
 }
 
+/// Cumulative end offsets (exclusive) of each volume discovered for `archive_path`.
+/// Single-volume archives return a single-element vec of the file size.
+fn volume_end_offsets(archive_path: &Path, vol_count: usize) -> Vec<u64> {
+    if vol_count <= 1 {
+        return vec![std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0)];
+    }
+    let mut out = Vec::with_capacity(vol_count);
+    let mut acc = 0u64;
+    for vol in crate::split::discover_volumes(archive_path) {
+        acc = acc.saturating_add(std::fs::metadata(&vol).map(|m| m.len()).unwrap_or(0));
+        out.push(acc);
+    }
+    out
+}
+
+/// Best-effort compressed-data start offset of entry `index` within the concatenated
+/// virtual stream, used to map the current read position onto a split volume.
+fn entry_data_start_offset<R: std::io::Read + std::io::Seek>(
+    index: usize,
+    archive: &mut ZipArchive<R>,
+) -> Option<u64> {
+    archive.by_index_raw(index).ok().map(|f| f.data_start())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_zip_streaming(
     archive_path: &Path,
@@ -660,6 +1220,7 @@ fn extract_zip_streaming(
     start: Instant,
 ) -> HyperResult<ExtractReport> {
     let mv = MultiVolumeReader::open(archive_path)?;
+    let vol_count = mv.volume_count();
     let mut archive = match ZipArchive::new(mv) {
         Ok(a) => a,
         Err(e) => {
@@ -677,11 +1238,18 @@ fn extract_zip_streaming(
                     )],
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     smart_subfolder_created: false,
+            skipped_existing: 0,
                 });
             }
             return Err(HyperError::CorruptedArchive(format!("Invalid ZIP: {e}")));
         }
     };
+
+    // Compute the compressed-data offset (0-based) at which each volume boundary starts,
+    // so the progress callback can report "正在读取第 X/N 卷" by cumulative bytes read.
+    // Returns cumulative offsets of each volume (exclusive end), plus total archive bytes.
+    let vol_ends: Vec<u64> = volume_end_offsets(archive_path, vol_count);
+    let total_archive_bytes = vol_ends.last().copied().unwrap_or(0);
 
     let len = archive.len();
     let mut raw_names = Vec::with_capacity(len);
@@ -698,9 +1266,11 @@ fn extract_zip_streaming(
     };
 
     let guard = ZipBombGuard::new(opts.security.clone());
+    let policy = OverwritePolicy::from_options(opts);
     let mut extracted_files = 0usize;
     let mut extracted_dirs = 0usize;
     let mut total_bytes = 0u64;
+    let mut skipped_existing = 0usize;
     let mut skipped_corrupt = Vec::new();
     let mut working_password: Option<String> = None;
 
@@ -736,9 +1306,10 @@ fn extract_zip_streaming(
             continue;
         }
 
-        if !opts.overwrite && out_path.exists() {
+        let Some(out_path) = policy.resolve(&out_path) else {
+            skipped_existing += 1;
             continue;
-        }
+        };
 
         let mut extracted_ok = false;
         let mut last_err: Option<HyperError> = None;
@@ -842,6 +1413,18 @@ fn extract_zip_streaming(
 
         if let Some(cb) = progress {
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            // Estimate which volume the current read position falls into, so the UI can show
+            // "正在读取第 X/N 卷" while streaming across split volumes.
+            let (cur_vol, total_vols) = if vol_count > 1 && total_archive_bytes > 0 {
+                let pos_est = entry_data_start_offset(i, &mut archive).unwrap_or(0);
+                let idx = vol_ends
+                    .iter()
+                    .position(|&end| pos_est < end)
+                    .unwrap_or(vol_count - 1);
+                (idx + 1, vol_count)
+            } else {
+                (0, 0)
+            };
             cb(ProgressEvent {
                 stage: "extract".to_string(),
                 current_item: decoded_name,
@@ -851,6 +1434,8 @@ fn extract_zip_streaming(
                 total_bytes: total_bytes.max(1),
                 speed_bytes_per_sec: (total_bytes as f64) / elapsed,
                 percent: ((i + 1) as f32 / len.max(1) as f32 * 100.0).min(100.0),
+                current_volume: cur_vol,
+                total_volumes: total_vols,
             });
         }
     }
@@ -864,6 +1449,7 @@ fn extract_zip_streaming(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 
@@ -1084,16 +1670,43 @@ pub fn modify_zip(
                 } else {
                     format!("{arc_name}/")
                 };
+                let mut dir_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .last_modified_time(if opts.privacy_mode {
+                        zip::DateTime::default()
+                    } else {
+                        fs_modified_to_zip_datetime(&item.disk_path)
+                    });
+                if opts.privacy_mode {
+                    dir_opts = dir_opts.unix_permissions(0o755);
+                }
                 writer
-                    .add_directory(
-                        dir_name,
-                        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-                    )
+                    .add_directory(dir_name, dir_opts)
                     .map_err(|e| HyperError::Codec(e.to_string()))?;
                 continue;
             }
-            let (method, level) = resolve_zip_method(opts, &item.disk_path);
-            let mut fopts = SimpleFileOptions::default().compression_method(method);
+            let mut src = File::open(&item.disk_path)?;
+            let first_read = if opts.smart_store && opts.codec != CodecChoice::Store {
+                src.read(&mut buf)?
+            } else {
+                0
+            };
+            let sample = if first_read > 0 {
+                Some(&buf[..first_read.min(4096)])
+            } else {
+                None
+            };
+            let (method, level) = resolve_zip_method(opts, &item.disk_path, sample);
+            let mut fopts = SimpleFileOptions::default()
+                .compression_method(method)
+                .last_modified_time(if opts.privacy_mode {
+                    zip::DateTime::default()
+                } else {
+                    fs_modified_to_zip_datetime(&item.disk_path)
+                });
+            if opts.privacy_mode {
+                fopts = fopts.unix_permissions(0o644);
+            }
             if let Some(lv) = level {
                 fopts = fopts.compression_level(Some(lv));
             }
@@ -1105,7 +1718,9 @@ pub fn modify_zip(
             writer
                 .start_file(&arc_name, fopts)
                 .map_err(|e| HyperError::Codec(e.to_string()))?;
-            let mut src = File::open(&item.disk_path)?;
+            if first_read > 0 {
+                writer.write_all(&buf[..first_read])?;
+            }
             loop {
                 let n = src.read(&mut buf)?;
                 if n == 0 {
@@ -1289,4 +1904,167 @@ pub fn salvage_damaged_zip(
         used_recovery_record: false,
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn debug_dump_mt_temp_zip_bytes() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("dbg.bin");
+        let data: Vec<u8> = (0..17 * 1024 * 1024usize)
+            .map(|i| ((i as u64).wrapping_mul(6364136223846793005) >> 33) as u8)
+            .collect();
+        std::fs::write(&src, &data).unwrap();
+        let item = InputFile {
+            disk_path: src,
+            archive_path: "dbg.bin".to_string(),
+            size: data.len() as u64,
+            is_dir: false,
+        };
+        let tmp = tempfile::Builder::new()
+            .prefix(".dbg-mt-")
+            .suffix(".zip")
+            .tempfile_in(dir.path())
+            .unwrap();
+        write_mt_zstd_temp_zip(
+            &tmp,
+            &item,
+            "dbg.bin",
+            15,
+            4,
+            hyperzip_win::cpu::CoreMode::All,
+            false,
+            &CancelToken::new(),
+            None,
+            Instant::now(),
+            1,
+            1,
+            0,
+            data.len() as u64,
+        )
+        .unwrap();
+        let bytes = std::fs::read(tmp.path()).unwrap();
+        eprintln!("TEMP SIZE: {}", bytes.len());
+        eprintln!(
+            "LFH name field (30..37): {:02x?}",
+            &bytes[30..37]
+        );
+        // Structural check: local header name must be the archive name, followed
+        // immediately by the first zstd frame magic (28 b5 2f fd).
+        assert_eq!(&bytes[30..37], b"dbg.bin", "LFH name corrupted");
+        assert_eq!(&bytes[37..41], &[0x28, 0xb5, 0x2f, 0xfd], "data not at data_start");
+        // EOCD cd_size must cover the full central directory (46 fields + name).
+        let eocd_at = bytes.len() - 22;
+        let cd_size = u32::from_le_bytes(bytes[eocd_at + 12..eocd_at + 16].try_into().unwrap());
+        assert_eq!(cd_size as usize, 46 + 7, "EOCD cd_size wrong");
+    }
+
+    #[test]
+    fn mt_zstd_large_file_roundtrip_matches_source_bytes() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("big_mt.bin");
+        // 17 MiB (> LARGE_FILE_MT_ZSTD_MIN_BYTES) of pseudo-random data.
+        let data: Vec<u8> = (0..17 * 1024 * 1024usize)
+            .map(|i| ((i as u64).wrapping_mul(6364136223846793005) >> 33) as u8)
+            .collect();
+        std::fs::write(&src, &data).unwrap();
+        let files = vec![InputFile {
+            disk_path: src.clone(),
+            archive_path: "big_mt.bin".to_string(),
+            size: data.len() as u64,
+            is_dir: false,
+        }];
+
+        let mut opts = CompressOptions::default();
+        opts.codec = CodecChoice::Zstd;
+        opts.level = Some(7);
+        opts.threads = Some(4);
+        let out = dir.path().join("out.zip");
+        create_zip(&out, &files, &opts, &CancelToken::new(), None).unwrap();
+
+        let (_, entries) = list_zip(&out, EncodingChoice::Auto).unwrap();
+        assert_eq!(entries.len(), 1);
+        let got =
+            read_zip_entry_bytes(&out, entries[0].index, &[], usize::MAX).unwrap();
+        assert_eq!(got.len(), data.len());
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn create_zip_preserves_modified_timestamp_unless_privacy_mode() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let mut files = Vec::new();
+        for i in 0..5 {
+            let p = src_dir.join(format!("file_{i}.txt"));
+            std::fs::write(&p, format!("hello world {i}")).unwrap();
+            let size = std::fs::metadata(&p).unwrap().len();
+            files.push(InputFile {
+                disk_path: p,
+                archive_path: format!("src/file_{i}.txt"),
+                size,
+                is_dir: false,
+            });
+        }
+        files.insert(
+            0,
+            InputFile {
+                disk_path: src_dir.clone(),
+                archive_path: "src".to_string(),
+                size: 0,
+                is_dir: true,
+            },
+        );
+
+        let expected = fs_modified_to_zip_datetime(&files[1].disk_path);
+        let expected_str = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            expected.year(),
+            expected.month(),
+            expected.day(),
+            expected.hour(),
+            expected.minute(),
+            expected.second()
+        );
+        assert_ne!(expected_str, "1980-01-01 00:00:00");
+
+        let out_normal = dir.path().join("normal.zip");
+        let opts = CompressOptions::default();
+        create_zip(&out_normal, &files, &opts, &CancelToken::new(), None).unwrap();
+        let (_, entries) = list_zip(&out_normal, EncodingChoice::Auto).unwrap();
+        for e in &entries {
+            assert_ne!(
+                e.modified.as_deref(),
+                Some("1980-01-01 00:00:00"),
+                "entry {} lost its modified timestamp",
+                e.path
+            );
+        }
+
+        let out_private = dir.path().join("private.zip");
+        let mut priv_opts = CompressOptions::default();
+        priv_opts.privacy_mode = true;
+        create_zip(
+            &out_private,
+            &files,
+            &priv_opts,
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap();
+        let (_, priv_entries) = list_zip(&out_private, EncodingChoice::Auto).unwrap();
+        for e in &priv_entries {
+            assert_eq!(
+                e.modified.as_deref(),
+                Some("1980-01-01 00:00:00"),
+                "privacy mode should strip timestamp on {}",
+                e.path
+            );
+        }
+    }
 }

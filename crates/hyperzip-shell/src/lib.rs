@@ -68,13 +68,21 @@ fn dll_directory() -> PathBuf {
 }
 
 fn gui_exe_path() -> PathBuf {
-    let dir = dll_directory();
-    let cap = dir.join("HyperZip.exe");
-    if cap.exists() {
-        cap
-    } else {
-        dir.join("hyperzip.exe")
+    // 1. Prefer the executable registered by the GUI's shell-integration installer.
+    if let Some(registered) = hyperzip_win::shell_reg::query_active_exe() {
+        if registered.exists() {
+            return registered;
+        }
     }
+    // 2. Fallback to sibling executables next to hyperzip_shell.dll.
+    let dir = dll_directory();
+    for name in ["HyperZip.exe", "hyperzip.exe"] {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join("HyperZip.exe")
 }
 
 fn extract_selected_paths(psiitemarray: Option<&IShellItemArray>) -> Vec<PathBuf> {
@@ -101,7 +109,6 @@ fn extract_selected_paths(psiitemarray: Option<&IShellItemArray>) -> Vec<PathBuf
 #[derive(Clone, Copy)]
 enum SubAction {
     SmartExtract,
-    ExtractHere,
     AddZip,
     Add7z,
     VerifyHash,
@@ -134,7 +141,6 @@ impl SubAction {
         };
         match self {
             Self::SmartExtract => "智能解压到此处 (Smart Extract)".to_string(),
-            Self::ExtractHere => "解压到当前文件夹".to_string(),
             Self::AddZip => format!("添加到 \"{label_name}.zip\""),
             Self::Add7z => format!("添加到 \"{label_name}.7z\" (极限压缩)"),
             Self::VerifyHash => "校验哈希 (BLAKE3 / SHA-256)".to_string(),
@@ -145,7 +151,6 @@ impl SubAction {
     fn guid(&self) -> GUID {
         match self {
             Self::SmartExtract => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D91),
-            Self::ExtractHere => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D92),
             Self::AddZip => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D93),
             Self::Add7z => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D94),
             Self::VerifyHash => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D95),
@@ -164,11 +169,6 @@ impl SubAction {
             Self::SmartExtract => {
                 for p in paths {
                     let _ = Command::new(&gui).arg("--smart-extract").arg(p).spawn();
-                }
-            }
-            Self::ExtractHere => {
-                for p in paths {
-                    let _ = Command::new(&gui).arg("--extract-here").arg(p).spawn();
                 }
             }
             Self::AddZip => {
@@ -214,7 +214,7 @@ impl IExplorerCommand_Impl for HyperZipLeafCommand_Impl {
     }
 
     fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_pwstr("HyperZip V2.0 Native Archiver")
+        alloc_co_pwstr("HyperZip Native Archiver")
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
@@ -324,7 +324,7 @@ impl IExplorerCommand_Impl for HyperZipRootCommand_Impl {
     }
 
     fn GetToolTip(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        alloc_co_pwstr("HyperZip V2.0 - High-Performance Multi-Format Archiver")
+        alloc_co_pwstr("HyperZip - High-Performance Multi-Format Archiver")
     }
 
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
@@ -354,7 +354,6 @@ impl IExplorerCommand_Impl for HyperZipRootCommand_Impl {
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
         let commands: Vec<IExplorerCommand> = [
             SubAction::SmartExtract,
-            SubAction::ExtractHere,
             SubAction::AddZip,
             SubAction::Add7z,
             SubAction::VerifyHash,
@@ -434,7 +433,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     let gui = gui_exe_path();
     let cli = dir.join("hzip.exe");
     let dll = dir.join("hyperzip_shell.dll");
-    match hyperzip_win::shell_reg::register_shell_integration(&gui, &cli, Some(&dll), false) {
+    match hyperzip_win::shell_reg::register_shell_integration(&gui, &cli, Some(&dll), false, &[], &[]) {
         Ok(()) => S_OK,
         Err(_) => windows::Win32::Foundation::E_FAIL,
     }

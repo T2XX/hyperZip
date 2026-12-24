@@ -16,7 +16,7 @@ version = "2.0.0"
 edition = "2021"
 authors = ["HyperZip Contributors"]
 license = "MIT OR Apache-2.0"
-description = "HyperZip V2.0 - High-performance native multi-format archiver for Windows built in Rust"
+description = "HyperZip - High-performance native multi-format archiver for Windows built in Rust"
 
 [workspace.dependencies]
 # Internal crates
@@ -32,7 +32,9 @@ zstd = { version = "0.13", features = ["zstdmt"] }
 xz2 = "0.1"
 bzip2 = "0.5"
 lz4_flex = "0.11"
+brotli = "7.0"
 cab = "0.6"
+cfb = "0.10"
 ar = "0.9"
 delharc = "0.8"
 unrar = "0.5"
@@ -44,7 +46,6 @@ memmap2 = "0.9"
 blake3 = { version = "1.8", features = ["rayon", "mmap"] }
 sha2 = "0.10"
 crc32fast = "1.4"
-reed-solomon-erasure = "6.0"
 chardetng = "0.1"
 encoding_rs = "0.8"
 

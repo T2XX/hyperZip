@@ -2,8 +2,9 @@
 name = "hyperzip-core"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
-description = "HyperZip V2.0 core compression, extraction, pipeline, recovery, encoding, and security engine"
+description = "HyperZip core compression, extraction, pipeline, recovery, encoding, and security engine"
 
 [dependencies]
 hyperzip-win.workspace = true
@@ -15,7 +16,9 @@ zstd.workspace = true
 xz2.workspace = true
 bzip2.workspace = true
 lz4_flex.workspace = true
+brotli.workspace = true
 cab.workspace = true
+cfb.workspace = true
 ar.workspace = true
 delharc.workspace = true
 unrar.workspace = true
@@ -26,14 +29,12 @@ memmap2.workspace = true
 blake3.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true
-reed-solomon-erasure.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
 walkdir.workspace = true
 regex.workspace = true
 chrono.workspace = true

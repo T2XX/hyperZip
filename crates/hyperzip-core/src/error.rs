@@ -1,4 +1,4 @@
-//! Error types for HyperZip V2.0 core engine.
+//! Error types for HyperZip core engine.
 
 use thiserror::Error;
 
@@ -22,6 +22,15 @@ pub enum HyperError {
     #[error("Security Shield blocked symlink escape: '{link}' -> '{target}'")]
     SymlinkEscapeBlocked { link: String, target: String },
 
+    #[error("Security Shield detected malware/threat: {0}")]
+    ThreatDetected(String),
+
+    #[error("Windows Hello verification required to unlock Password Vault")]
+    WindowsHelloRequired,
+
+    #[error("Windows Hello verification failed: {0}")]
+    WindowsHelloFailed(String),
+
     #[error("Password required to open encrypted archive")]
     PasswordRequired,
 
@@ -31,8 +40,8 @@ pub enum HyperError {
     #[error("Archive is corrupted: {0}")]
     CorruptedArchive(String),
 
-    #[error("Recovery failed: {0}")]
-    RecoveryFailed(String),
+    #[error("Missing split volume: {0}")]
+    MissingVolume(String),
 
     #[error("Operation cancelled by user")]
     Cancelled,

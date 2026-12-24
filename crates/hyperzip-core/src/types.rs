@@ -1,9 +1,10 @@
-//! Core domain data structures for HyperZip V2.0.
+//! Core domain data structures for HyperZip.
 
 use crate::encoding::EncodingChoice;
 use crate::security::SecurityPolicy;
 use hyperzip_win::cpu::CoreMode;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,10 +21,12 @@ pub enum ArchiveFormat {
     TarZst,
     TarXz,
     TarBz2,
+    TarBr,
     Gz,
     Zst,
     Xz,
     Bz2,
+    Br,
 
     // Read-Only Compatibility & Image Formats
     Rar,
@@ -39,22 +42,52 @@ pub enum ArchiveFormat {
     Lz4,
     Vhd,
     Vhdx,
+    Msi,
+    Sfx,
+    /// NSIS (Nullsoft Scriptable Install System) installer `.exe` (read-only unpacking).
+    Nsis,
+    /// Inno Setup installer `.exe` (read-only unpacking).
+    Inno,
 }
 
 impl ArchiveFormat {
     /// Detect format primarily from file extension (supporting compound `.tar.*` extensions),
-    /// with optional magic-byte sniffing fallback.
+    /// with magic-byte sniffing fallback (including ISO/UDF descriptors & PE SFX payloads).
     pub fn detect(path: &Path) -> Option<Self> {
         if let Some(fmt) = Self::from_path_extension(path) {
             return Some(fmt);
         }
         // Fallback to magic-byte sniffing if file exists
         if let Ok(mut f) = std::fs::File::open(path) {
-            use std::io::Read;
+            use std::io::{Read, Seek, SeekFrom};
             let mut buf = [0u8; 512];
             if let Ok(n) = f.read(&mut buf) {
                 if let Some(fmt) = Self::from_magic(&buf[..n]) {
                     return Some(fmt);
+                }
+                // Probe ISO 9660 / UDF Volume Descriptor at sector 16 (offset 32768)
+                if f.seek(SeekFrom::Start(32768)).is_ok() {
+                    let mut iso_hdr = [0u8; 6];
+                    if f.read_exact(&mut iso_hdr).is_ok()
+                        && (&iso_hdr[1..6] == b"CD001"
+                            || &iso_hdr[1..6] == b"BEA01"
+                            || &iso_hdr[1..6] == b"NSR02"
+                            || &iso_hdr[1..6] == b"NSR03")
+                    {
+                        return Some(Self::Iso);
+                    }
+                }
+                // Probe PE executable (MZ) for embedded 7z/RAR/ZIP SFX payload
+                if n >= 2 && &buf[0..2] == b"MZ" {
+                    if crate::formats::installer::detect_nsis_payload(path).is_some() {
+                        return Some(Self::Nsis);
+                    }
+                    if crate::formats::installer::detect_inno_payload(path).is_some() {
+                        return Some(Self::Inno);
+                    }
+                    if crate::formats::installer::detect_sfx_payload(path).is_some() {
+                        return Some(Self::Sfx);
+                    }
                 }
             }
         }
@@ -63,7 +96,7 @@ impl ArchiveFormat {
 
     pub fn from_path_extension(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-        // Strip split-volume trailing suffix like `.001` or `.z01`
+        // Strip split-volume trailing suffix like `.001`, `.part1.rar`, or `.r00`
         let base_name = strip_volume_suffix(&name);
 
         if base_name.ends_with(".tar.gz") || base_name.ends_with(".tgz") {
@@ -84,6 +117,9 @@ impl ArchiveFormat {
         {
             return Some(Self::TarBz2);
         }
+        if base_name.ends_with(".tar.br") || base_name.ends_with(".tbr") {
+            return Some(Self::TarBr);
+        }
 
         let ext = Path::new(base_name)
             .extension()?
@@ -91,15 +127,16 @@ impl ArchiveFormat {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "zip" | "jar" | "war" | "apk" | "epub" | "docx" | "xlsx" | "pptx" | "cbz" => {
-                Some(Self::Zip)
-            }
+            "zip" | "jar" | "war" | "apk" | "epub" | "docx" | "xlsx" | "pptx" | "cbz"
+            | "vsix" | "whl" | "nupkg" | "xpi" | "odt" | "ods" | "odp" | "crx" | "xap"
+            | "kmz" | "ipa" => Some(Self::Zip),
             "7z" => Some(Self::SevenZ),
             "tar" => Some(Self::Tar),
             "gz" | "gzip" => Some(Self::Gz),
             "zst" | "zstd" => Some(Self::Zst),
             "xz" => Some(Self::Xz),
             "bz2" | "bzip2" => Some(Self::Bz2),
+            "br" | "brotli" => Some(Self::Br),
             "rar" | "cbr" => Some(Self::Rar),
             "iso" => Some(Self::Iso),
             "cab" => Some(Self::Cab),
@@ -113,15 +150,33 @@ impl ArchiveFormat {
             "lz4" => Some(Self::Lz4),
             "vhd" => Some(Self::Vhd),
             "vhdx" => Some(Self::Vhdx),
+            "msi" | "msp" | "mst" | "cfb" => Some(Self::Msi),
+            e if e.len() == 3
+                && e.starts_with('r')
+                && e[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                Some(Self::Rar)
+            }
+            e if e.len() == 3
+                && e.starts_with('z')
+                && e[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                Some(Self::Zip)
+            }
             _ => None,
         }
     }
 
     pub fn from_magic(header: &[u8]) -> Option<Self> {
-        if header.len() >= 4 && &header[0..4] == b"PK\x03\x04"
-            || header.len() >= 4 && &header[0..4] == b"PK\x05\x06"
+        if header.len() >= 4
+            && (&header[0..4] == b"PK\x03\x04"
+                || &header[0..4] == b"PK\x05\x06"
+                || &header[0..4] == b"PK\x07\x08")
         {
             return Some(Self::Zip);
+        }
+        if header.len() >= 8 && &header[0..8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+            return Some(Self::Msi);
         }
         if header.len() >= 6 && &header[0..6] == b"7z\xBC\xAF\x27\x1C" {
             return Some(Self::SevenZ);
@@ -183,19 +238,42 @@ impl ArchiveFormat {
                 | Self::TarZst
                 | Self::TarXz
                 | Self::TarBz2
+                | Self::TarBr
                 | Self::Gz
                 | Self::Zst
                 | Self::Xz
                 | Self::Bz2
+                | Self::Lz4
+                | Self::Br
         )
     }
 
     pub fn is_streaming_compound(&self) -> bool {
-        matches!(self, Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2)
+        matches!(
+            self,
+            Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2 | Self::TarBr
+        )
     }
 
     pub fn supports_encryption(&self) -> bool {
         matches!(self, Self::Zip | Self::SevenZ)
+    }
+
+    /// Read-only *container* formats that the user might naturally expect to edit
+    /// (i.e. they hold files the user could plausibly want to add/remove), but which
+    /// cannot be modified in-place due to licensing or format constraints.
+    ///
+    /// This is used by the GUI to show a friendly "read-only" banner and offer
+    /// one-click repacking to a writable `.7z` / `.zip` instead of a silent error.
+    ///
+    /// Disk images (ISO, VHD, DMG, WIM, MSI, SFX, NSIS, Inno) are intentionally
+    /// excluded — they are not "archives" in the user's mental model, so the banner
+    /// would be out of place.
+    pub fn is_readonly_container(&self) -> bool {
+        matches!(
+            self,
+            Self::Rar | Self::Cab | Self::Ar | Self::Deb | Self::Rpm | Self::Cpio | Self::Lzh
+        )
     }
 
     pub fn display_name(&self) -> &'static str {
@@ -207,23 +285,29 @@ impl ArchiveFormat {
             Self::TarZst => "TAR+Zstd (.tar.zst)",
             Self::TarXz => "TAR+XZ (.tar.xz)",
             Self::TarBz2 => "TAR+BZip2 (.tar.bz2)",
+            Self::TarBr => "TAR+Brotli (.tar.br)",
             Self::Gz => "GZip (.gz)",
             Self::Zst => "Zstd (.zst)",
             Self::Xz => "XZ (.xz)",
             Self::Bz2 => "BZip2 (.bz2)",
+            Self::Br => "Brotli (.br)",
             Self::Rar => "RAR (Read-Only)",
-            Self::Iso => "ISO 9660 Image (Read-Only)",
+            Self::Iso => "ISO 9660 / UDF Image (Read-Only)",
             Self::Cab => "Microsoft CAB (Read-Only)",
-            Self::Wim => "Windows WIM Image (Read-Only)",
+            Self::Wim => "Windows WIM/ESD Image (Read-Only)",
             Self::Dmg => "Apple DMG Image (Read-Only)",
             Self::Ar => "Unix AR (Read-Only)",
             Self::Deb => "Debian Package (.deb) (Read-Only)",
             Self::Rpm => "RPM Package (.rpm) (Read-Only)",
             Self::Cpio => "CPIO Archive (Read-Only)",
             Self::Lzh => "LZH / LHA (Read-Only)",
-            Self::Lz4 => "LZ4 Frame (Read-Only)",
+            Self::Lz4 => "LZ4 Frame (.lz4)",
             Self::Vhd => "VHD Disk Image (Read-Only)",
             Self::Vhdx => "VHDX Disk Image (Read-Only)",
+            Self::Msi => "Windows MSI / OLE Compound (Read-Only)",
+            Self::Sfx => "SFX Self-Extracting Executable (Read-Only)",
+            Self::Nsis => "NSIS Installer (.exe) (Read-Only)",
+            Self::Inno => "Inno Setup Installer (.exe) (Read-Only)",
         }
     }
 
@@ -236,10 +320,12 @@ impl ArchiveFormat {
             Self::TarZst,
             Self::TarXz,
             Self::TarBz2,
+            Self::TarBr,
             Self::Gz,
             Self::Zst,
             Self::Xz,
             Self::Bz2,
+            Self::Br,
             Self::Rar,
             Self::Iso,
             Self::Cab,
@@ -253,6 +339,100 @@ impl ArchiveFormat {
             Self::Lz4,
             Self::Vhd,
             Self::Vhdx,
+            Self::Msi,
+            Self::Sfx,
+            Self::Nsis,
+            Self::Inno,
+        ]
+    }
+
+    /// Filename extensions accepted by native "open archive" pickers.
+    /// Covers every pattern recognized by `from_path_extension`, plus `.exe` installer payloads
+    /// and `.001` as the entry point of split volumes.
+    pub fn open_dialog_extensions() -> &'static [&'static str] {
+        &[
+            "zip",
+            "7z",
+            "tar",
+            "tar.gz",
+            "tgz",
+            "tar.zst",
+            "tzst",
+            "tar.zstd",
+            "tar.xz",
+            "txz",
+            "tar.bz2",
+            "tbz2",
+            "tbz",
+            "tar.br",
+            "tbr",
+            "gz",
+            "gzip",
+            "zst",
+            "zstd",
+            "xz",
+            "bz2",
+            "bzip2",
+            "br",
+            "brotli",
+            "lz4",
+            "rar",
+            "cbr",
+            "iso",
+            "cab",
+            "wim",
+            "esd",
+            "swm",
+            "dmg",
+            "ar",
+            "a",
+            "lib",
+            "deb",
+            "rpm",
+            "cpio",
+            "lzh",
+            "lha",
+            "vhd",
+            "vhdx",
+            "msi",
+            "msp",
+            "mst",
+            "cfb",
+            "exe",
+            "001",
+            "jar",
+            "war",
+            "apk",
+            "epub",
+            "docx",
+            "xlsx",
+            "pptx",
+            "cbz",
+            "vsix",
+            "whl",
+            "nupkg",
+            "xpi",
+            "odt",
+            "ods",
+            "odp",
+            "crx",
+            "xap",
+            "kmz",
+            "ipa",
+        ]
+    }
+
+    /// Writable archive containers offered by native "save archive" pickers.
+    pub fn save_dialog_formats() -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("ZIP", &["zip"]),
+            ("7-Zip", &["7z"]),
+            ("TAR.ZST", &["tar.zst"]),
+            ("TAR.GZ", &["tar.gz"]),
+            ("TAR.XZ", &["tar.xz"]),
+            ("TAR.BZ2", &["tar.bz2"]),
+            ("TAR.BR", &["tar.br"]),
+            ("TAR", &["tar"]),
         ]
     }
 }
@@ -264,6 +444,7 @@ fn strip_volume_suffix(name: &str) -> &str {
         if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
             return &name[..dot];
         }
+        // e.g. archive.r00 -> archive.rar (caller handles `.rNN` via from_path_extension? handle below)
     }
     name
 }
@@ -371,12 +552,32 @@ pub struct CompressOptions {
     pub comment: Option<String>,
     /// Optional split volume size in bytes (e.g. 100MB, 500MB, 4GB).
     pub split_volume_size: Option<u64>,
-    /// Optional Reed-Solomon recovery record redundancy percentage (1..=50).
+    /// Optional PAR2 recovery set redundancy percentage (1..=100).
     pub recovery_percent: Option<u8>,
     /// Worker thread count (`None` = auto based on core_mode).
     pub threads: Option<usize>,
     /// P/E hybrid core scheduling mode.
     pub core_mode: CoreMode,
+    /// Privacy / Clean Mode: strip NTFS ACL/owner metadata, zero/normalize timestamps,
+    /// and filter OS junk files (`.DS_Store`, `Thumbs.db`, `desktop.ini`, etc.).
+    #[serde(default)]
+    pub privacy_mode: bool,
+    /// Delete source files/directories after successful archiving.
+    #[serde(default)]
+    pub delete_sources_after_compress: bool,
+    /// Optional exclude patterns (e.g. `target/`, `node_modules/`, `.git/`, `*.tmp`).
+    /// Excluded directories are pruned before traversal so large build caches are never scanned.
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    /// ZIP large-file chunk-parallel compression for the Zstd codec (independent
+    /// per-chunk frames merged into one entry). Disable for strict third-party
+    /// compatibility with ZIP+Zstd readers that only decode a single frame.
+    #[serde(default = "default_true")]
+    pub zip_mt_zstd: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for CompressOptions {
@@ -397,6 +598,10 @@ impl Default for CompressOptions {
             recovery_percent: None,
             threads: None,
             core_mode: CoreMode::All,
+            privacy_mode: false,
+            delete_sources_after_compress: false,
+            exclude_patterns: Vec::new(),
+            zip_mt_zstd: true,
         }
     }
 }
@@ -406,8 +611,12 @@ impl Default for CompressOptions {
 pub struct ExtractOptions {
     /// Smart Extract: single root -> extract directly; multiple loose entries -> create subfolder.
     pub smart_extract: bool,
-    /// Overwrite existing files.
+    /// Overwrite existing files. When `false`, acts as `OverwritePolicy::Skip`.
     pub overwrite: bool,
+    /// What to do when a target file already exists (`Overwrite` / `Skip` / `AutoRename`).
+    /// Ignored when `overwrite` is `false`.
+    #[serde(default)]
+    pub overwrite_policy: OverwritePolicy,
     /// Optional explicit password.
     pub password: Option<String>,
     /// Automatically try passwords from local Windows DPAPI Password Vault.
@@ -426,11 +635,79 @@ pub struct ExtractOptions {
     pub core_mode: CoreMode,
 }
 
+/// Strategy when an extracted file would overwrite an existing file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverwritePolicy {
+    #[default]
+    Overwrite,
+    Skip,
+    AutoRename,
+}
+
+impl OverwritePolicy {
+    /// Resolve the actual output path for `desired`, or `None` when the entry should be skipped.
+    pub fn resolve(&self, desired: &Path) -> Option<PathBuf> {
+        match self {
+            OverwritePolicy::Overwrite => Some(desired.to_path_buf()),
+            OverwritePolicy::Skip => {
+                if desired.exists() {
+                    None
+                } else {
+                    Some(desired.to_path_buf())
+                }
+            }
+            OverwritePolicy::AutoRename => Some(auto_rename_path_avoiding(desired, &HashSet::new())),
+        }
+    }
+}
+
+/// Return `desired` if free, otherwise `name (1).ext`, `name (2).ext`, ...
+/// Paths in `reserved` are treated as already taken (used by parallel extractors).
+pub fn auto_rename_path_avoiding(desired: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
+    if !desired.exists() && !reserved.contains(desired) {
+        return desired.to_path_buf();
+    }
+    let parent = desired.parent().unwrap_or_else(|| Path::new(""));
+    let stem = desired
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = desired.extension().and_then(|s| s.to_str());
+    for i in 1u64..1_000_000 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let cand = if parent.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            parent.join(&name)
+        };
+        if !cand.exists() && !reserved.contains(&cand) {
+            return cand;
+        }
+    }
+    desired.to_path_buf()
+}
+
+impl OverwritePolicy {
+    /// Effective policy accounting for the legacy `overwrite: bool` flag.
+    pub fn from_options(opts: &ExtractOptions) -> Self {
+        if !opts.overwrite {
+            OverwritePolicy::Skip
+        } else {
+            opts.overwrite_policy
+        }
+    }
+}
+
 impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             smart_extract: false,
             overwrite: true,
+            overwrite_policy: OverwritePolicy::Overwrite,
             password: None,
             use_password_vault: true,
             encoding: EncodingChoice::Auto,
@@ -454,6 +731,12 @@ pub struct ProgressEvent {
     pub total_bytes: u64,
     pub speed_bytes_per_sec: f64,
     pub percent: f32,
+    /// 1-based index of the split volume currently being read (1 when not multi-volume).
+    #[serde(default)]
+    pub current_volume: usize,
+    /// Total number of discovered split volumes (0/1 when not multi-volume).
+    #[serde(default)]
+    pub total_volumes: usize,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
@@ -499,6 +782,9 @@ pub struct ExtractReport {
     pub warnings: Vec<String>,
     pub elapsed_ms: u64,
     pub smart_subfolder_created: bool,
+    /// Number of existing files left untouched because of the conflict policy.
+    #[serde(default)]
+    pub skipped_existing: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

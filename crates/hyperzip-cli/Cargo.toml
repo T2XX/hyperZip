@@ -2,8 +2,9 @@
 name = "hyperzip-cli"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
-description = "hzip - High-performance CLI for HyperZip V2.0"
+description = "hzip - High-performance CLI for HyperZip"
 
 [[bin]]
 name = "hzip"

@@ -9,7 +9,7 @@ use crate::error::{HyperError, HyperResult};
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, ExtractOptions, ExtractReport,
-    TestReport,
+    OverwritePolicy, TestReport,
 };
 use std::collections::HashSet;
 use std::fs::File;
@@ -176,6 +176,52 @@ fn parse_iso_records(path: &Path) -> HyperResult<Vec<IsoRecord>> {
 
 pub fn list_iso(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    // Prefer UDF (ECMA-167) when present so Win10/11 & >4GB ISOs show the full real tree
+    // instead of the ISO 9660 `README.TXT` stub.
+    if let Ok((vol_id, udf_records)) = super::udf::parse_udf_records(path) {
+        if !udf_records.is_empty() {
+            let mut total_uncompressed = 0u64;
+            let entries: Vec<ArchiveEntry> = udf_records
+                .into_iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    total_uncompressed = total_uncompressed.saturating_add(r.size);
+                    ArchiveEntry {
+                        index: idx,
+                        path: r.path.clone(),
+                        raw_name: r.path.into_bytes(),
+                        is_dir: r.is_dir,
+                        is_symlink: false,
+                        symlink_target: None,
+                        size: r.size,
+                        compressed_size: r.size,
+                        modified: None,
+                        crc32: None,
+                        encrypted: false,
+                        method: "UDF".to_string(),
+                        comment: None,
+                    }
+                })
+                .collect();
+
+            let info = ArchiveInfo {
+                path: path.to_path_buf(),
+                format: ArchiveFormat::Iso,
+                archive_size,
+                entry_count: entries.len(),
+                total_uncompressed,
+                total_compressed: archive_size,
+                has_encrypted_entries: false,
+                comment: vol_id,
+                detected_encoding: "UDF (ECMA-167)".to_string(),
+                is_split: false,
+                volume_count: 1,
+                has_recovery_record: crate::par2::has_par2_set(path),
+            };
+            return Ok((info, entries));
+        }
+    }
+
     let records = parse_iso_records(path)?;
     let mut total_uncompressed = 0u64;
     let entries: Vec<ArchiveEntry> = records
@@ -213,7 +259,7 @@ pub fn list_iso(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
         detected_encoding: "ISO9660/Joliet".to_string(),
         is_split: false,
         volume_count: 1,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
     Ok((info, entries))
 }
@@ -224,6 +270,12 @@ pub fn extract_iso(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
+    if let Ok((_, udf_records)) = super::udf::parse_udf_records(path) {
+        if !udf_records.is_empty() {
+            return super::udf::extract_udf(path, dest_root, opts, cancel);
+        }
+    }
+
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
     let selected_set: HashSet<String> = opts
@@ -232,11 +284,13 @@ pub fn extract_iso(
         .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
         .collect();
     let guard = ZipBombGuard::new(opts.security.clone());
+    let policy = OverwritePolicy::from_options(opts);
     let records = parse_iso_records(path)?;
     let mut f = File::open(path)?;
 
     let mut extracted_files = 0usize;
     let mut extracted_dirs = 0usize;
+    let mut skipped_existing = 0usize;
     let mut total_bytes = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
 
@@ -251,6 +305,10 @@ pub fn extract_iso(
             std::fs::create_dir_all(&out_path)?;
             extracted_dirs += 1;
         } else {
+            let Some(out_path) = policy.resolve(&out_path) else {
+                skipped_existing += 1;
+                continue;
+            };
             f.seek(SeekFrom::Start(r.extent_lba as u64 * ISO_SECTOR_SIZE))?;
             let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, r.size as u64)?;
             let mut rem = r.size as usize;
@@ -277,6 +335,7 @@ pub fn extract_iso(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 
@@ -285,6 +344,9 @@ pub fn read_iso_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
+    if let Ok(bytes) = super::udf::read_udf_entry_bytes(path, entry_path, max_bytes) {
+        return Ok(bytes);
+    }
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
     let records = parse_iso_records(path)?;
     for r in records {
@@ -459,7 +521,7 @@ pub fn list_wim(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
         detected_encoding: "UTF-16LE (WIM)".to_string(),
         is_split: false,
         volume_count: 1,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
     Ok((info, entries))
 }
@@ -479,7 +541,9 @@ pub fn extract_wim(
         .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
         .collect();
     let mut f = File::open(path)?;
+    let policy = OverwritePolicy::from_options(opts);
     let mut extracted_files = 0usize;
+    let mut skipped_existing = 0usize;
     let mut total_bytes = 0u64;
 
     for r in resources {
@@ -487,7 +551,11 @@ pub fn extract_wim(
         if !selected_set.is_empty() && !selected_set.contains(r.name.trim_matches('/')) {
             continue;
         }
-        let out_path = sanitize_archive_path(&r.name, dest_root, &opts.security)?;
+        let desired = sanitize_archive_path(&r.name, dest_root, &opts.security)?;
+        let Some(out_path) = policy.resolve(&desired) else {
+            skipped_existing += 1;
+            continue;
+        };
         f.seek(SeekFrom::Start(r.offset))?;
         let mut data = vec![0u8; r.size.min(64 * 1024 * 1024) as usize];
         f.read_exact(&mut data)?;
@@ -506,6 +574,7 @@ pub fn extract_wim(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 
@@ -617,7 +686,7 @@ pub fn list_dmg(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
         detected_encoding: "UTF-8".to_string(),
         is_split: false,
         volume_count: 1,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
     Ok((info, entries))
 }
@@ -630,15 +699,21 @@ pub fn extract_dmg(
 ) -> HyperResult<ExtractReport> {
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
+    let policy = OverwritePolicy::from_options(opts);
     let sections = parse_dmg_sections(path)?;
     let mut f = File::open(path)?;
     let mut extracted_files = 0usize;
+    let mut skipped_existing = 0usize;
     let mut total_bytes = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
 
     for s in sections {
         cancel.check()?;
-        let out_path = sanitize_archive_path(&s.name, dest_root, &opts.security)?;
+        let desired = sanitize_archive_path(&s.name, dest_root, &opts.security)?;
+        let Some(out_path) = policy.resolve(&desired) else {
+            skipped_existing += 1;
+            continue;
+        };
         f.seek(SeekFrom::Start(s.offset))?;
         let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, s.size)?;
         let mut rem = s.size;
@@ -661,6 +736,7 @@ pub fn extract_dmg(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 
@@ -852,7 +928,7 @@ pub fn list_vhd_or_vhdx(
         detected_encoding: "UTF-8".to_string(),
         is_split: false,
         volume_count: 1,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
     Ok((info, entries))
 }
@@ -866,10 +942,12 @@ pub fn extract_vhd_or_vhdx(
 ) -> HyperResult<ExtractReport> {
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
+    let policy = OverwritePolicy::from_options(opts);
     let (_, items) = parse_vhd_or_vhdx(path, format)?;
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
     let mut extracted_files = 0usize;
+    let mut skipped_existing = 0usize;
     let mut total_bytes = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
 
@@ -879,7 +957,11 @@ pub fn extract_vhd_or_vhdx(
             continue;
         }
         let avail = (file_len - it.offset).min(it.size);
-        let out_path = sanitize_archive_path(&it.name, dest_root, &opts.security)?;
+        let desired = sanitize_archive_path(&it.name, dest_root, &opts.security)?;
+        let Some(out_path) = policy.resolve(&desired) else {
+            skipped_existing += 1;
+            continue;
+        };
         f.seek(SeekFrom::Start(it.offset))?;
         let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, avail)?;
         let mut rem = avail;
@@ -902,6 +984,7 @@ pub fn extract_vhd_or_vhdx(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 

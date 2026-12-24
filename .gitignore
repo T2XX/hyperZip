@@ -7,6 +7,15 @@
 # Standalone release packaging output
 /dist/
 
+# Automated test suite generated artifacts
+/test_artifacts/
+/.scratch-test/
+/.screenshots/
+
+# Local tooling / agent workspace data
+/.trae/
+/.trae-html-share-packages/
+
 # Portable runtime flag & local config/vault
 portable.flag
 hyperzip.toml

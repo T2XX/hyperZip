@@ -11,7 +11,7 @@ use crate::split::MultiVolumeReader;
 use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CodecChoice, CompressOptions,
     CompressionPreset, CorruptEntryReport, ExtractOptions, ExtractReport, FaultPolicy,
-    ProgressCallback, ProgressEvent, TestReport,
+    OverwritePolicy, ProgressCallback, ProgressEvent, TestReport,
 };
 use sevenz_rust2::encoder_options::{
     AesEncoderOptions, Bzip2Options, DeflateOptions, EncoderOptions, Lzma2Options, LzmaOptions,
@@ -114,7 +114,7 @@ pub fn list_7z(
         detected_encoding: "UTF-16LE (7z)".to_string(),
         is_split: vol_count > 1,
         volume_count: vol_count,
-        has_recovery_record: crate::recovery::default_recovery_path(path).exists(),
+        has_recovery_record: crate::par2::has_par2_set(path),
     };
 
     Ok((info, entries))
@@ -241,15 +241,44 @@ pub fn create_7z(
         let arc_name = item.archive_path.replace('\\', "/");
 
         if item.is_dir {
-            let entry = SzEntry::new_directory(&arc_name);
+            let mut entry = SzEntry::new_directory(&arc_name);
+            if opts.privacy_mode {
+                entry.has_last_modified_date = false;
+                entry.has_creation_date = false;
+                entry.has_access_date = false;
+                entry.has_windows_attributes = false;
+            }
             writer
                 .push_archive_entry::<&[u8]>(entry, None)
                 .map_err(|e| HyperError::Codec(format!("7z add dir failed: {e}")))?;
         } else {
-            let entry = SzEntry::from_path(&item.disk_path, arc_name.clone());
+            let mut entry = if opts.privacy_mode {
+                SzEntry::new_file(&arc_name)
+            } else {
+                SzEntry::from_path(&item.disk_path, arc_name.clone())
+            };
+            if opts.privacy_mode {
+                entry.has_last_modified_date = false;
+                entry.has_creation_date = false;
+                entry.has_access_date = false;
+                entry.has_windows_attributes = false;
+            }
             let file = File::open(&item.disk_path)?;
+            // Throttled streaming progress: a single huge file would otherwise
+            // emit its progress event only after the whole entry is compressed.
+            let reader = crate::progress::ProgressReader::new(
+                file,
+                progress,
+                "compress-7z",
+                &arc_name,
+                idx + 1,
+                total_entries,
+                processed_bytes,
+                total_bytes,
+                start,
+            );
             writer
-                .push_archive_entry(entry, Some(file))
+                .push_archive_entry(entry, Some(reader))
                 .map_err(|e| HyperError::Codec(format!("7z add file failed: {e}")))?;
             processed_bytes += item.size;
         }
@@ -269,6 +298,8 @@ pub fn create_7z(
                 } else {
                     ((idx + 1) as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
                 },
+                current_volume: 0,
+                total_volumes: 0,
             });
         }
     }
@@ -292,6 +323,19 @@ pub fn extract_7z(
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
 
+    // Pre-compute volume boundaries so progress can show "正在读取第 X/N 卷".
+    let vol_count = crate::split::discover_volumes(archive_path).len();
+    let vol_ends: Vec<u64> = {
+        let mut acc = 0u64;
+        crate::split::discover_volumes(archive_path)
+            .into_iter()
+            .map(|p| {
+                acc = acc.saturating_add(std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+                acc
+            })
+            .collect()
+    };
+
     let (mut reader, _) = open_7z_reader(archive_path, passwords)?;
     if let Some(t) = opts.threads {
         reader.set_thread_count(t.clamp(1, 64) as u32);
@@ -299,6 +343,8 @@ pub fn extract_7z(
 
     let total_entries = reader.archive().files.len();
     let total_bytes_expected: u64 = reader.archive().files.iter().map(|f| f.size()).sum();
+    // Cumulative uncompressed size of files visited so far, used as a rough stream position proxy.
+    let mut cum_uncompressed = 0u64;
 
     let selected_set: HashSet<String> = opts
         .selected_entries
@@ -307,8 +353,10 @@ pub fn extract_7z(
         .collect();
 
     let guard = ZipBombGuard::new(opts.security.clone());
+    let policy = OverwritePolicy::from_options(opts);
     let mut extracted_files = 0usize;
     let mut extracted_dirs = 0usize;
+    let mut skipped_existing = 0usize;
     let mut processed_bytes = 0u64;
     let mut processed_entries = 0usize;
     let mut skipped_corrupt: Vec<CorruptEntryReport> = Vec::new();
@@ -352,10 +400,11 @@ pub fn extract_7z(
             return Ok(true);
         }
 
-        if !opts.overwrite && out_path.exists() {
+        let Some(out_path) = policy.resolve(&out_path) else {
+            skipped_existing += 1;
             let _ = std::io::copy(data_reader, &mut std::io::sink());
             return Ok(true);
-        }
+        };
 
         let mut out_file = match hyperzip_win::fs_io::create_preallocated_file(&out_path, entry.size())
         {
@@ -407,9 +456,23 @@ pub fn extract_7z(
 
         extracted_files += 1;
         processed_bytes += entry_written;
+        cum_uncompressed = cum_uncompressed.saturating_add(entry.size());
 
         if let Some(cb) = progress {
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            // Map the approximate stream position (cumulative uncompressed bytes) onto a volume.
+            let (cur_vol, total_vols) = if vol_count > 1 && total_bytes_expected > 0 {
+                let pos_est = (cum_uncompressed as u128 * vol_ends.last().copied().unwrap_or(0) as u128
+                    / total_bytes_expected as u128)
+                    as u64;
+                let idx = vol_ends
+                    .iter()
+                    .position(|&end| pos_est < end)
+                    .unwrap_or(vol_count - 1);
+                (idx + 1, vol_count)
+            } else {
+                (0, 0)
+            };
             cb(ProgressEvent {
                 stage: "extract-7z".to_string(),
                 current_item: name,
@@ -423,6 +486,8 @@ pub fn extract_7z(
                 } else {
                     (processed_entries as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
                 },
+                current_volume: cur_vol,
+                total_volumes: total_vols,
             });
         }
 
@@ -456,6 +521,7 @@ pub fn extract_7z(
         warnings: Vec::new(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
+        skipped_existing,
     })
 }
 

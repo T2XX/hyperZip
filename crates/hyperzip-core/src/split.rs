@@ -108,15 +108,19 @@ pub fn split_file(source: &Path, volume_size: u64, remove_source: bool) -> Hyper
     Ok(volumes)
 }
 
-/// Discover all contiguous volumes belonging to `first_volume` (e.g. `foo.zip.001`, `.002`, ...).
+/// Discover all contiguous volumes belonging to `first_volume`:
+/// - Numeric split sets: `foo.zip.001`, `foo.zip.002`, ...
+/// - RAR5 modern sets: `foo.part1.rar`, `foo.part2.rar`, ... (or zero-padded `part01.rar`, `part001.rar`)
+/// - RAR legacy sets: `foo.rar`, `foo.r00`, `foo.r01`, ...
 pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
     let name = match path.file_name().and_then(|n| n.to_str()) {
         Some(n) => n,
         None => return vec![path.to_path_buf()],
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let lower = name.to_ascii_lowercase();
 
-    // Match `<base>.001` .. `<base>.999`
+    // 1. Match `<base>.001` .. `<base>.9999`
     if let Some(dot) = name.rfind('.') {
         let suffix = &name[dot + 1..];
         if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
@@ -124,6 +128,77 @@ pub fn discover_volumes(path: &Path) -> Vec<PathBuf> {
             let mut list = Vec::new();
             for i in 1..=9999 {
                 let candidate = parent.join(format!("{base}.{i:03}"));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+
+    // 2. Match RAR5 `<base>.part1.rar`, `<base>.part01.rar`, `<base>.part001.rar`, ...
+    if lower.ends_with(".rar") {
+        let without_rar = &name[..name.len() - 4];
+        if let Some(dot) = without_rar.rfind('.') {
+            let tag = &without_rar[dot + 1..];
+            let tag_lower = tag.to_ascii_lowercase();
+            if let Some(digits) = tag_lower.strip_prefix("part") {
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    let base = &without_rar[..dot];
+                    let pad = digits.len();
+                    let mut list = Vec::new();
+                    for i in 1..=9999 {
+                        let candidate = if pad > 1 {
+                            parent.join(format!("{base}.part{i:0pad$}.rar"))
+                        } else {
+                            parent.join(format!("{base}.part{i}.rar"))
+                        };
+                        if candidate.exists() {
+                            list.push(candidate);
+                        } else {
+                            break;
+                        }
+                    }
+                    if !list.is_empty() {
+                        return list;
+                    }
+                }
+            }
+        }
+
+        // 3. Match legacy RAR `<base>.rar`, `<base>.r00`, `<base>.r01`, ...
+        let base = &name[..name.len() - 4];
+        let r00 = parent.join(format!("{base}.r00"));
+        if r00.exists() {
+            let mut list = vec![path.to_path_buf()];
+            for i in 0..=99 {
+                let candidate = parent.join(format!("{base}.r{i:02}"));
+                if candidate.exists() {
+                    list.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            return list;
+        }
+    }
+
+    // 4. Match if user opened `.r00` directly
+    if let Some(dot) = lower.rfind('.') {
+        let ext = &lower[dot + 1..];
+        if ext.len() == 3 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit()) {
+            let base = &name[..dot];
+            let first = parent.join(format!("{base}.rar"));
+            let mut list = Vec::new();
+            if first.exists() {
+                list.push(first);
+            }
+            for i in 0..=99 {
+                let candidate = parent.join(format!("{base}.r{i:02}"));
                 if candidate.exists() {
                     list.push(candidate);
                 } else {
@@ -184,15 +259,141 @@ struct VolumeSegment {
     len: u64,
 }
 
+/// Discover all contiguous volumes belonging to `first_volume`, returning an
+/// error with `"missing split volume '<expected_path>'"` if a numbering gap is
+/// detected (e.g. `.001` and `.003` exist, so `.002` is missing).
+pub fn discover_volumes_checked(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n,
+        None => return Ok(vec![path.to_path_buf()]),
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let lower = name.to_ascii_lowercase();
+
+    // 1. Check `<base>.001` .. `<base>.9999` for gaps
+    if let Some(dot) = name.rfind('.') {
+        let suffix = &name[dot + 1..];
+        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            let base = &name[..dot];
+            let mut present_indices: Vec<usize> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                let prefix = format!("{base}.").to_ascii_lowercase();
+                for entry in rd.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let fname_lower = fname.to_ascii_lowercase();
+                    if let Some(rest) = fname_lower.strip_prefix(&prefix) {
+                        if rest.len() == 3 && rest.chars().all(|c| c.is_ascii_digit()) {
+                            if let Ok(n) = rest.parse::<usize>() {
+                                if n >= 1 {
+                                    present_indices.push(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(&max_idx) = present_indices.iter().max() {
+                let mut list = Vec::with_capacity(max_idx);
+                for i in 1..=max_idx {
+                    let candidate = parent.join(format!("{base}.{i:03}"));
+                    if candidate.exists() {
+                        list.push(candidate);
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "missing split volume '{}' (expected part {i}/{max_idx} of {})",
+                                candidate.display(),
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+                return Ok(list);
+            }
+        }
+    }
+
+    // 2. Check RAR5 `<base>.part1.rar`, `<base>.part01.rar`, ... for gaps
+    if lower.ends_with(".rar") {
+        let without_rar = &name[..name.len() - 4];
+        if let Some(dot) = without_rar.rfind('.') {
+            let tag_lower = without_rar[dot + 1..].to_ascii_lowercase();
+            if let Some(digits) = tag_lower.strip_prefix("part") {
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    let base = &without_rar[..dot];
+                    let pad = digits.len();
+                    let mut present_indices: Vec<usize> = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(parent) {
+                        let prefix = format!("{base}.part").to_ascii_lowercase();
+                        for entry in rd.flatten() {
+                            let fname_lower =
+                                entry.file_name().to_string_lossy().to_ascii_lowercase();
+                            if let Some(rest) = fname_lower
+                                .strip_prefix(&prefix)
+                                .and_then(|s| s.strip_suffix(".rar"))
+                            {
+                                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                                    if let Ok(n) = rest.parse::<usize>() {
+                                        if n >= 1 {
+                                            present_indices.push(n);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&max_idx) = present_indices.iter().max() {
+                        let mut list = Vec::with_capacity(max_idx);
+                        for i in 1..=max_idx {
+                            let candidate = if pad > 1 {
+                                parent.join(format!("{base}.part{i:0pad$}.rar"))
+                            } else {
+                                parent.join(format!("{base}.part{i}.rar"))
+                            };
+                            if candidate.exists() {
+                                list.push(candidate);
+                            } else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!(
+                                        "missing split volume '{}' (expected part {i}/{max_idx} of {})",
+                                        candidate.display(),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        return Ok(list);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(discover_volumes(path))
+}
+
 impl MultiVolumeReader {
     pub fn open(first_or_any_volume: &Path) -> io::Result<Self> {
-        let paths = discover_volumes(first_or_any_volume);
+        let paths = discover_volumes_checked(first_or_any_volume)?;
         let mut volumes = Vec::with_capacity(paths.len());
         let mut offset = 0u64;
-        for p in paths {
-            let len = std::fs::metadata(&p)?.len();
+        for p in &paths {
+            let len = match std::fs::metadata(p) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "missing split volume '{}' (expected next part of {first_or_any_volume:?})",
+                            p.display()
+                        ),
+                    ));
+                }
+            };
             volumes.push(VolumeSegment {
-                path: p,
+                path: p.clone(),
                 start_offset: offset,
                 len,
             });
@@ -218,6 +419,17 @@ impl MultiVolumeReader {
 
     pub fn total_len(&self) -> u64 {
         self.total_len
+    }
+
+    /// Index (0-based) of the volume file currently serving reads. Useful for
+    /// "正在读取第 X/N 卷" progress display. Resolved lazily on first read.
+    pub fn current_volume_index(&self) -> usize {
+        self.current_idx.min(self.volumes.len().saturating_sub(1))
+    }
+
+    /// Snapshot of the discovered volume paths, in order.
+    pub fn volume_paths(&self) -> Vec<PathBuf> {
+        self.volumes.iter().map(|v| v.path.clone()).collect()
     }
 
     fn locate_segment(&mut self, global_pos: u64) -> io::Result<Option<(usize, u64)>> {
@@ -277,5 +489,52 @@ impl Seek for MultiVolumeReader {
         }
         self.pos = new_pos as u64;
         Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_volumes_checked_detects_missing_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("archive.7z.001");
+        let v3 = dir.path().join("archive.7z.003");
+        std::fs::write(&v1, b"part1").unwrap();
+        std::fs::write(&v3, b"part3").unwrap();
+
+        let err = discover_volumes_checked(&v1).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("missing split volume"), "unexpected err: {msg}");
+        assert!(msg.contains("archive.7z.002"), "unexpected err: {msg}");
+    }
+
+    #[test]
+    fn discover_volumes_checked_accepts_contiguous_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("archive.zip.001");
+        let v2 = dir.path().join("archive.zip.002");
+        let v3 = dir.path().join("archive.zip.003");
+        std::fs::write(&v1, b"1").unwrap();
+        std::fs::write(&v2, b"2").unwrap();
+        std::fs::write(&v3, b"3").unwrap();
+
+        let list = discover_volumes_checked(&v1).unwrap();
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn discover_volumes_checked_detects_rar_part_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("data.part1.rar");
+        let p3 = dir.path().join("data.part3.rar");
+        std::fs::write(&p1, b"1").unwrap();
+        std::fs::write(&p3, b"3").unwrap();
+
+        let err = discover_volumes_checked(&p1).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("missing split volume"), "unexpected err: {msg}");
+        assert!(msg.contains("data.part2.rar"), "unexpected err: {msg}");
     }
 }

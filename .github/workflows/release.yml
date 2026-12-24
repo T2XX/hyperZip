@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Publish a GitHub Release for this tag (leave empty to only build artifacts)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: HyperZip (Portable win-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable
+      - name: Build GUI (static CRT) & CLI & Shell DLL
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\portable | Out-Null
+          Copy-Item target\release\hyperzip.exe dist\portable\HyperZip.exe
+          Copy-Item target\release\hzip.exe dist\portable\hzip.exe
+          Copy-Item target\release\hyperzip_shell.dll dist\portable\hyperzip_shell.dll
+          New-Item -ItemType File -Force dist\portable\portable.flag | Out-Null
+          Compress-Archive -Path dist\portable\* -DestinationPath dist\HyperZip-win-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperzip
+          path: dist/HyperZip-win-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: hyperzip
+          merge-multiple: true
+      - name: Generate release notes from commit message
+        run: git log -1 --pretty=%B > RELEASE_NOTES.md
+      - name: List release assets
+        run: ls -lh dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: HyperZip ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

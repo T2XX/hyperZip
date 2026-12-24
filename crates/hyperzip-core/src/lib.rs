@@ -1,32 +1,50 @@
-//! HyperZip V2.0 Core Engine.
+//! HyperZip Core Engine.
 //!
 //! Exports the unified `HyperEngine` API, format backends, Security Shield,
-//! Smart Engine, Reed-Solomon Recovery Records, DPAPI Password Vault,
+//! Smart Engine, PAR2 Recovery Sets, DPAPI Password Vault,
 //! Hybrid-Core Lock-Free Pipeline, Encoding Detector, Split Volumes, and Hashing.
 
 pub mod config;
+pub mod content_search;
+pub mod diff;
 pub mod encoding;
 pub mod engine;
 pub mod error;
 pub mod formats;
 pub mod hash;
-pub mod recovery;
+pub mod health;
+pub mod par2;
+pub mod password;
+pub mod progress;
 pub mod scheduler;
 pub mod security;
 pub mod smart;
 pub mod split;
+pub mod theme;
 pub mod types;
 pub mod vault;
 
 pub use config::{HyperConfig, ThemeMode};
+pub use diff::{
+    build_incremental_patch, diff_archives, ArchiveDiffReport, DiffEntry, DiffKind, DiffOptions,
+};
 pub use encoding::EncodingChoice;
 pub use engine::{CompressReport, HyperEngine};
 pub use error::{HyperError, HyperResult};
 pub use hash::{FileHashes, HashAlgorithm};
-pub use security::SecurityPolicy;
+pub use health::{corrupt_entries_to_health, HealthBadEntry, HealthReport};
+pub use password::{
+    evaluate_password_strength, generate_strong_password, PasswordGenOptions, PasswordStrength,
+    PasswordStrengthReport,
+};
+pub use progress::ProgressReader;
+pub use security::{
+    contains_bidi_override, format_safe_display_name, inspect_entry_risk, is_os_junk_file,
+    is_risk_visible, FileRiskKind, FileRiskReport, RiskLevel, SecurityPolicy,
+};
 pub use types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, CodecChoice, CompressOptions,
     CompressionPreset, CorruptEntryReport, ExtractOptions, ExtractReport, FaultPolicy,
-    ProgressCallback, ProgressEvent, RepairReport, TestReport,
+    OverwritePolicy, ProgressCallback, ProgressEvent, RepairReport, TestReport,
 };
 pub use vault::PasswordVault;

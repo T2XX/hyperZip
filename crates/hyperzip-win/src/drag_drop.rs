@@ -385,7 +385,7 @@ mod win_impl {
             let mut effect = DROPEFFECT(0);
             let hr = DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY, &mut effect);
             if hr == DRAGDROP_S_DROP {
-                Ok(true)
+                Ok((effect.0 & DROPEFFECT_COPY.0) != 0)
             } else if hr == DRAGDROP_S_CANCEL {
                 Ok(false)
             } else {

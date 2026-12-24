@@ -6,7 +6,7 @@
 //!
 //! This module coordinates those concurrent processes via a per-action Windows Named Mutex
 //! (`Local\HyperZip_ShellBatch_<action>`) and a temporary queue file:
-//! - The **first** process becomes the **Leader**, opens a short sliding debounce window (400 ms),
+//! - The **first** process becomes the **Leader**, opens a short sliding debounce window (650 ms),
 //!   collects all paths submitted by concurrent siblings, removes the queue file, and returns
 //!   `Some(all_paths)` to compress everything together into a single archive.
 //! - Every **sibling** process arriving during the window appends its path(s) to the queue and
