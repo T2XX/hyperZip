@@ -260,12 +260,21 @@ fn main() -> eframe::Result<()> {
         .with_drag_and_drop(true)
         .with_transparent(true);
 
+    // Quick-task popups use their own storage id so they never inherit the persisted
+    // geometry of the full-size main window (which made them open as huge empty frames).
+    if is_quick_shell_task {
+        viewport = viewport.with_app_id("hyperzip-quick-task");
+    }
+
     if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
 
     let native_options = eframe::NativeOptions {
         viewport,
+        // Explorer quick-task popups must stay compact on every launch — restoring the
+        // persisted main-window geometry would stretch them to the full GUI size.
+        persist_window: !is_quick_shell_task,
         ..Default::default()
     };
 
