@@ -17,7 +17,7 @@ fn main() {
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="HyperZip.Desktop" type="win32"/>
+  <assemblyIdentity version="2.0.1.0" processorArchitecture="*" name="HyperZip.Desktop" type="win32"/>
   <description>HyperZip Native Archiver</description>
   <dependency>
     <dependentAssembly>

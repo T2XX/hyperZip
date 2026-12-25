@@ -12,7 +12,7 @@ body:
     attributes:
       label: HyperZip version
       description: About dialog, or `hzip --version`
-      placeholder: "2.0.0"
+      placeholder: "2.0.1"
     validations:
       required: true
   - type: input

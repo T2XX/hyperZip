@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ar",
  "blake3",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-gui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "chrono",
@@ -2121,14 +2121,14 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-lzma2-sys"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "hyperzip-shell"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "hyperzip-win",
  "windows",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-win"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

@@ -3,7 +3,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="HyperZip"
            Manufacturer="HyperZip Contributors"
-           Version="2.0.0.0"
+           Version="2.0.1.0"
            UpgradeCode="8D4A3F12-6C9E-4B21-9A55-7E2F0C8B1D99"
            Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of HyperZip is already installed." />

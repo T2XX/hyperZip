@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "hzip",
-    version = "2.0.0",
+    version = "2.0.1",
     about = "HyperZip  — Ultra-fast native Rust multi-format archiver for Windows",
     long_about = None
 )]

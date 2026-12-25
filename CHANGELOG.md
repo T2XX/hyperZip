@@ -6,12 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-25
+
 ### Added
 
+- Native multithreaded LZMA2 compression for `.7z` via a bundled LZMA SDK 26.00 FFI crate (`hyperzip-lzma2-sys`) and a patched `sevenz-rust2` fork, with preset-tuned dictionaries and streaming solid blocks up to 256 MiB.
+- Benchmark comparison guide (English / Simplified Chinese) with measured results against 7-Zip 26.00, Windows bsdtar, and PowerShell, plus the `scripts/benchmarks.mjs` host runner.
 - `hzip bench` now runs a format/level compression-ratio and speed comparison matrix alongside the original engine micro-benchmarks, with `--formats`, `--presets`, `--levels`, `--input`, `--rounds`, `--skip-extract`, and repeatable `--report` export to Markdown, CSV, standalone HTML, and JSON.
 
 ### Fixed
 
+- Built-in shell menu settings: added localized labels for the four newer verbs (`extract-each`, `add-each-zip`, `convert-7z`, `convert-tar-zst`) and right-aligned the second-level group dropdowns.
+- ZIP presets now consistently use Deflate (fast level 1, balanced 6, ultra 9) instead of Zstd for broad extractor compatibility, and `hzip bench` codec labels match the actual encoder.
 - Windows Explorer quick task window opened oversized with large empty areas.
 - Entry table rubber-band selection now auto-scrolls near the top/bottom edges, and wheel scrolling during a drag no longer drops the anchored selection.
 
@@ -33,5 +39,6 @@ Initial public release: native core engine, desktop GUI, `hzip` CLI, and the Win
 - **Performance**: runtime SIMD detection (`AVX2` / `AES-NI` / `PCLMULQDQ`), hybrid P/E-core thread pinning (all / P-only / E-only background mode), NTFS `SetEndOfFile` preallocation, static CRT linking, and single-file portable execution.
 - **Documentation & release**: bilingual docs (`docs/en-us/`, `docs/zh-cn/`), WiX MSI and Winget manifest templates, fuzzing targets, and the portable `win-x64` release workflow.
 
-[Unreleased]: https://github.com/ns2250225/hyperZip/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/ns2250225/hyperZip/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/ns2250225/hyperZip/releases/tag/v2.0.1
 [2.0.0]: https://github.com/ns2250225/hyperZip/releases/tag/v2.0.0
