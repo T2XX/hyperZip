@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest a new capability or an improvement to existing behavior
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flag, or UI you would expect.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Archive formats / codecs
+        - Smart Store / Smart Extract
+        - Security & privacy
+        - Desktop UI / themes
+        - CLI
+        - Explorer integration
+        - Performance
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing tools, workarounds, or designs you have already tried.
+    validations:
+      required: false

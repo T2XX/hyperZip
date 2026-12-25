@@ -1,0 +1,67 @@
+name: Bug report
+description: Report a reproducible defect in the GUI, hzip CLI, shell extension, or a format backend
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For security issues (path traversal, zip bombs, parser crashes), do **not** file a public issue — follow the private reporting process in `SECURITY.md` at the repository root.
+        安全问题请勿公开提交，请按 SECURITY.md 私下报告。
+  - type: input
+    id: version
+    attributes:
+      label: HyperZip version
+      description: About dialog, or `hzip --version`
+      placeholder: "2.0.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 23H2 (22631.4169) x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop app (HyperZip.exe)
+        - CLI (hzip.exe)
+        - Explorer context menu (hyperzip_shell.dll)
+        - Core engine / format backend
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact `hzip` command, archive names, and GUI actions.
+      placeholder: |
+        1. Run `hzip a test.tar.zst ./src`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error messages, exit codes, or a screenshot. Attach a minimal archive sample when the bug is input-dependent.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / additional context
+      description: `hzip --json` output, worker logs, or anything else that helps.
+    validations:
+      required: false
