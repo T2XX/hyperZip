@@ -3,7 +3,7 @@ name = "hyperzip-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "hzip - High-performance CLI for HyperZip"
 
 [[bin]]
@@ -21,3 +21,4 @@ chrono.workspace = true
 rayon.workspace = true
 regex.workspace = true
 tempfile.workspace = true
+zeroize.workspace = true
