@@ -34,11 +34,19 @@ fn sort_header(
     let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
     let label_galley = painter.layout_no_wrap(label.to_string(), font, color);
     let arrow_str = if active {
-        if asc { "▲" } else { "▼" }
+        if asc {
+            "▲"
+        } else {
+            "▼"
+        }
     } else {
         "⇅"
     };
-    let arrow_color = if active { pal.accent } else { theme::with_alpha(color, 0.35) };
+    let arrow_color = if active {
+        pal.accent
+    } else {
+        theme::with_alpha(color, 0.35)
+    };
     let arrow_galley = painter.layout_no_wrap(
         arrow_str.to_string(),
         egui::FontId::new(10.0, egui::FontFamily::Proportional),
@@ -68,49 +76,65 @@ fn sort_header(
 }
 
 fn right_cell(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
-    ui.with_layout(
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.add_space(10.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.0)
-                        .color(color),
-                )
-                .truncate(),
-            )
-        },
-    )
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add_space(10.0);
+        ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0).color(color)).truncate())
+    })
     .inner
 }
 
+/// 拖选时的边缘自动滚动：指针靠近表格视口上下边缘时返回本帧应滚动的
+/// 内容位移（正值 = 内容下移 = 向上滚动）。
+fn drag_autoscroll_delta(body_rect: egui::Rect, pos: egui::Pos2, dt: f32) -> Option<f32> {
+    if !body_rect.x_range().contains(pos.x) {
+        return None;
+    }
+    let zone = (body_rect.height() * 0.12).clamp(16.0, 44.0);
+    let max_speed = 1600.0; // pt/s
+    let dt = dt.clamp(0.0, 0.05);
+    let factor = if pos.y < body_rect.top() + zone {
+        ((body_rect.top() + zone - pos.y) / zone).clamp(0.0, 1.0)
+    } else if pos.y > body_rect.bottom() - zone {
+        -((pos.y - (body_rect.bottom() - zone)) / zone).clamp(0.0, 1.0)
+    } else {
+        return None;
+    };
+    Some(factor * max_speed * dt)
+}
+
 impl HyperZipApp {
+    /// 当前指针位置对应的行号（浮点，按内容坐标）。
+    fn drag_row_at(&self, screen_y: f32) -> f32 {
+        let ds = &self.drag_select;
+        ds.row0_vis as f32 + (screen_y - ds.row0_top) / ds.row_step
+    }
+
     fn drag_box_rows(&self) -> Vec<usize> {
         let ds = &self.drag_select;
-        let Some(body_rect) = ds.body_rect else {
-            return Vec::new();
-        };
-        if ds.rendered_rows == 0 || ds.total_rows == 0 {
+        if ds.total_rows == 0 || ds.row_step <= 0.5 {
             return Vec::new();
         }
-        let y1 = ds.start.y.clamp(body_rect.top(), body_rect.bottom());
-        let y2 = ds.current.y.clamp(body_rect.top(), body_rect.bottom());
-        let top = y1.min(y2);
-        let bottom = y1.max(y2);
-        let end = (ds.row0_vis + ds.rendered_rows)
-            .min(ds.total_rows)
-            .min(self.filtered_indices.len());
+        // 锚点按行号保存，滚轮滚动时选区跟随内容，不会因为视口移动而丢失。
+        let anchor = ds.anchor_row;
+        let cursor = self.drag_row_at(ds.current.y);
+        let (top, bottom) = if anchor <= cursor {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        let row_frac = (ds.row_height / ds.row_step).max(0.0);
+        let first = (top - row_frac).ceil().max(0.0);
+        let last = bottom.floor();
+        if last < 0.0 {
+            return Vec::new();
+        }
+        let end = (last as usize)
+            .min(ds.total_rows.saturating_sub(1))
+            .min(self.filtered_indices.len().saturating_sub(1));
         let mut rows = Vec::new();
-        for vis_idx in ds.row0_vis..end {
-            let k = (vis_idx - ds.row0_vis) as f32;
-            let row_top = ds.row0_top + k * ds.row_step;
-            let row_bottom = row_top + ds.row_height;
-            if row_bottom >= top && row_top <= bottom {
-                if let Some(&entry_idx) = self.filtered_indices.get(vis_idx) {
-                    rows.push(entry_idx);
-                }
+        for vis_idx in first as usize..=end {
+            if let Some(&entry_idx) = self.filtered_indices.get(vis_idx) {
+                rows.push(entry_idx);
             }
         }
         rows
@@ -135,11 +159,18 @@ impl HyperZipApp {
         let (origin, latest) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
         let start = origin.or(latest).unwrap_or_default();
         let current = latest.unwrap_or(start);
+        let snapshot = self.selected_indices.clone();
+        let anchor_row = if self.drag_select.row_step > 0.5 && self.drag_select.total_rows > 0 {
+            self.drag_row_at(start.y)
+        } else {
+            0.0
+        };
         self.drag_select.active = true;
         self.drag_select.start = start;
         self.drag_select.current = current;
+        self.drag_select.anchor_row = anchor_row;
         self.drag_select.flip_mode = flip_mode;
-        self.drag_select.snapshot = self.selected_indices.clone();
+        self.drag_select.snapshot = snapshot;
         self.apply_drag_box();
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         ctx.request_repaint();
@@ -167,10 +198,11 @@ impl HyperZipApp {
             self.drag_select.current = pos;
         }
         if !down {
+            // 用松开时的位置再算一次，避免最后一帧的位移被丢掉。
+            self.apply_drag_box();
             self.finish_drag_select();
             return;
         }
-        self.apply_drag_box();
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         ctx.request_repaint();
     }
@@ -188,10 +220,11 @@ impl HyperZipApp {
         let mut ctx_delete_req = false;
         let mut ctx_extract_req = false;
         let mut ctx_reveal_req = false;
+        let mut ctx_rename_req = false;
+        let mut ctx_move_req = false;
         let mut bg_clicked = false;
         let mut bg_drag_started = false;
         let mut first_row_geom: Option<(usize, f32)> = None;
-        let mut rendered_rows = 0usize;
         let mut body_rect_captured: Option<egui::Rect> = None;
         let mut spacing_y = 0.0f32;
         let pal = theme::palette(&self.config, self.is_dark(), self.translucent_active);
@@ -360,6 +393,21 @@ impl HyperZipApp {
                     );
                     bg_clicked = bg_resp.clicked();
                     bg_drag_started = bg_resp.drag_started();
+                    // 拖选时指针停留在视口上下边缘附近 → 自动滚动列表，
+                    // 让一次拖动就能选中远超一屏的条目。
+                    if self.drag_select.active {
+                        let dt = ctx.input(|i| i.stable_dt);
+                        if let Some(delta) =
+                            drag_autoscroll_delta(body_rect, self.drag_select.current, dt)
+                        {
+                            // 逐帧步进（按 dt 计算速度），不再叠加平滑动画，避免追赶延迟。
+                            body.ui_mut().scroll_with_delta_animation(
+                                egui::vec2(0.0, delta),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            ctx.request_repaint();
+                        }
+                    }
                     // O(1) virtual row rendering — smoothly handles 1,000,000+ entries!
                     body.rows(row_height, total_rows, |mut row| {
                         let vis_idx = row.index();
@@ -378,10 +426,8 @@ impl HyperZipApp {
                         row.col(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.add_space(10.0);
-                            let (icon_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(16.0, 16.0),
-                                egui::Sense::hover(),
-                            );
+                            let (icon_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                             let icon_color = if entry.is_dir {
                                 pal.folder
                             } else if risk_level == hyperzip_core::RiskLevel::Critical {
@@ -396,9 +442,14 @@ impl HyperZipApp {
                             if entry.is_dir {
                                 theme::paint_folder_glyph(ui.painter(), icon_rect, icon_color);
                             } else {
-                                let filled = entry.encrypted
-                                    || risk_level != hyperzip_core::RiskLevel::Safe;
-                                theme::paint_file_glyph(ui.painter(), icon_rect, icon_color, filled);
+                                let filled =
+                                    entry.encrypted || risk_level != hyperzip_core::RiskLevel::Safe;
+                                theme::paint_file_glyph(
+                                    ui.painter(),
+                                    icon_rect,
+                                    icon_color,
+                                    filled,
+                                );
                             }
                             let name_color = match risk_level {
                                 hyperzip_core::RiskLevel::Critical => pal.danger,
@@ -407,7 +458,11 @@ impl HyperZipApp {
                             };
                             let display = {
                                 let s = short_name(&entry.path);
-                                if s.is_empty() { entry.path.as_str() } else { s }
+                                if s.is_empty() {
+                                    entry.path.as_str()
+                                } else {
+                                    s
+                                }
                             };
                             let mut rich = RichText::new(display).size(13.5).color(name_color);
                             if risk_level == hyperzip_core::RiskLevel::Critical {
@@ -459,15 +514,15 @@ impl HyperZipApp {
                                 tr(lang, Msg::TypeFolder).to_string()
                             } else {
                                 let m = entry.method.trim();
-                                if m.is_empty() { tr(lang, Msg::TypeFile).to_string() } else { m.to_string() }
+                                if m.is_empty() {
+                                    tr(lang, Msg::TypeFile).to_string()
+                                } else {
+                                    m.to_string()
+                                }
                             };
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(ty)
-                                        .size(12.0)
-                                        .color(muted),
-                                )
-                                .truncate(),
+                                egui::Label::new(RichText::new(ty).size(12.0).color(muted))
+                                    .truncate(),
                             );
                         });
 
@@ -475,7 +530,6 @@ impl HyperZipApp {
                         if first_row_geom.is_none() {
                             first_row_geom = Some((vis_idx, resp.rect.top()));
                         }
-                        rendered_rows += 1;
                         if resp.secondary_clicked() && !is_selected {
                             self.selected_indices.clear();
                             self.selected_indices.insert(entry_idx);
@@ -496,14 +550,20 @@ impl HyperZipApp {
                         resp.context_menu(|ui| {
                             ui.set_min_width(210.0);
                             if ui
-                                .add_enabled(single_file_selected, egui::Button::new(tr(lang, Msg::BtnPreview)))
+                                .add_enabled(
+                                    single_file_selected,
+                                    egui::Button::new(tr(lang, Msg::BtnPreview)),
+                                )
                                 .clicked()
                             {
                                 preview_req = Some(entry_idx);
                                 ui.close_menu();
                             }
                             if ui
-                                .add_enabled(can_edit, egui::Button::new(tr(lang, Msg::BtnExtractTo)))
+                                .add_enabled(
+                                    can_edit,
+                                    egui::Button::new(tr(lang, Msg::BtnExtractTo)),
+                                )
                                 .clicked()
                             {
                                 ctx_extract_req = true;
@@ -521,6 +581,26 @@ impl HyperZipApp {
                             }
                             if ui
                                 .add_enabled(
+                                    can_edit && writable && self.selected_indices.len() == 1,
+                                    egui::Button::new(tr(lang, Msg::CtxRenameEntry)),
+                                )
+                                .clicked()
+                            {
+                                ctx_rename_req = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_edit && writable,
+                                    egui::Button::new(tr(lang, Msg::CtxMoveEntries)),
+                                )
+                                .clicked()
+                            {
+                                ctx_move_req = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
                                     can_edit,
                                     egui::Button::new(tr(lang, Msg::BtnCopyToClipboard)),
                                 )
@@ -531,7 +611,10 @@ impl HyperZipApp {
                             }
                             ui.separator();
                             if ui
-                                .add_enabled(has_archive, egui::Button::new(tr(lang, Msg::BtnOpenContaining)))
+                                .add_enabled(
+                                    has_archive,
+                                    egui::Button::new(tr(lang, Msg::BtnOpenContaining)),
+                                )
                                 .clicked()
                             {
                                 ctx_reveal_req = true;
@@ -561,13 +644,14 @@ impl HyperZipApp {
                                 ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
                             if shift {
                                 if let Some(anchor) = self.last_selected_row {
-                                    if let Some(ai) = self
-                                        .filtered_indices
-                                        .iter()
-                                        .position(|&x| x == anchor)
+                                    if let Some(ai) =
+                                        self.filtered_indices.iter().position(|&x| x == anchor)
                                     {
-                                        let (lo, hi) =
-                                            if ai <= vis_idx { (ai, vis_idx) } else { (vis_idx, ai) };
+                                        let (lo, hi) = if ai <= vis_idx {
+                                            (ai, vis_idx)
+                                        } else {
+                                            (vis_idx, ai)
+                                        };
                                         for &idx in &self.filtered_indices[lo..=hi] {
                                             if !self.selected_indices.remove(&idx) {
                                                 self.selected_indices.insert(idx);
@@ -595,7 +679,8 @@ impl HyperZipApp {
                         if resp.double_clicked() {
                             if entry.is_dir {
                                 dir_nav_req = Some(entry.path.clone());
-                            } else if risk_level != hyperzip_core::RiskLevel::Safe && !skip_risk_confirm
+                            } else if risk_level != hyperzip_core::RiskLevel::Safe
+                                && !skip_risk_confirm
                             {
                                 risk_confirm_req = Some((
                                     entry_idx,
@@ -611,13 +696,21 @@ impl HyperZipApp {
 
         if let Some(body_rect) = body_rect_captured {
             self.drag_select.body_rect = Some(body_rect);
-            self.drag_select.rendered_rows = rendered_rows;
             self.drag_select.total_rows = total_rows;
             self.drag_select.row_height = row_height;
             self.drag_select.row_step = row_height + spacing_y;
             if let Some((vis_idx, top)) = first_row_geom {
                 self.drag_select.row0_vis = vis_idx;
                 self.drag_select.row0_top = top;
+            }
+            if self.drag_select.active {
+                // 用本帧的最新行几何换算锚点的屏幕位置（滚轮/自动滚动后
+                // 锚点贴在原条目上），再按内容坐标重算选区。
+                if self.drag_select.row_step > 0.5 && self.drag_select.total_rows > 0 {
+                    let ds = &mut self.drag_select;
+                    ds.start.y = ds.row0_top + (ds.anchor_row - ds.row0_vis as f32) * ds.row_step;
+                }
+                self.apply_drag_box();
             }
         }
         if bg_clicked && !self.drag_select.active {
@@ -634,7 +727,16 @@ impl HyperZipApp {
             self.begin_drag_select(ctx, flip);
         }
         if self.drag_select.active {
-            let rect = egui::Rect::from_two_pos(self.drag_select.start, self.drag_select.current);
+            // 选区锚点可能已被滚动带到视口之外，绘制时裁剪到表格视口内。
+            let mut a = self.drag_select.start;
+            let mut b = self.drag_select.current;
+            if let Some(body_rect) = self.drag_select.body_rect {
+                for p in [&mut a, &mut b] {
+                    p.x = p.x.clamp(body_rect.left(), body_rect.right());
+                    p.y = p.y.clamp(body_rect.top(), body_rect.bottom());
+                }
+            }
+            let rect = egui::Rect::from_two_pos(a, b);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("hz_drag_select_overlay"),
@@ -685,13 +787,20 @@ impl HyperZipApp {
         if ctx_delete_req && !self.busy {
             self.delete_selected_entries();
         }
+        if ctx_rename_req && !self.busy {
+            self.open_rename_selected_prompt();
+        }
+        if ctx_move_req && !self.busy {
+            self.open_move_selected_prompt();
+        }
         if ctx_extract_req && !self.busy {
             self.extract_selected_interactive();
         }
         if ctx_reveal_req {
             if let Some(path) = self.current_path.clone() {
                 open_in_explorer(&path, true);
-                self.status_message = tr(lang, Msg::LocatedInExplorer).replace("{path}", &path.display().to_string());
+                self.status_message =
+                    tr(lang, Msg::LocatedInExplorer).replace("{path}", &path.display().to_string());
                 self.status_is_error = false;
             }
         }

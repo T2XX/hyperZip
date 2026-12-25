@@ -38,6 +38,7 @@ fn main() {
 </assembly>
 "#,
         );
-        res.compile().expect("Failed to compile Windows icon/manifest resources");
+        res.compile()
+            .expect("Failed to compile Windows icon/manifest resources");
     }
 }

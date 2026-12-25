@@ -198,11 +198,9 @@ impl HyperZipApp {
                                         tr(lang, Msg::QueueStatusWaiting).to_string(),
                                         pal.text_muted,
                                     ),
-                                    QueueTaskState::Done => (
-                                        label,
-                                        tr(lang, Msg::QueueStatusDone).to_string(),
-                                        pal.ok,
-                                    ),
+                                    QueueTaskState::Done => {
+                                        (label, tr(lang, Msg::QueueStatusDone).to_string(), pal.ok)
+                                    }
                                     QueueTaskState::Failed => (
                                         label,
                                         tr(lang, Msg::QueueStatusFailed).to_string(),
@@ -226,8 +224,7 @@ impl HyperZipApp {
                                         // Task label takes the remaining width,
                                         // ellipsized like `.hz-queue-task-label`.
                                         let reserve = 260.0;
-                                        let label_max =
-                                            (ui.available_width() - reserve).max(120.0);
+                                        let label_max = (ui.available_width() - reserve).max(120.0);
                                         let mut job = egui::text::LayoutJob::default();
                                         job.append(
                                             &label,
@@ -243,7 +240,6 @@ impl HyperZipApp {
                                             max_width: label_max,
                                             break_anywhere: true,
                                             overflow_character: Some('…'),
-                                            ..Default::default()
                                         };
                                         ui.label(job);
                                         ui.with_layout(
@@ -259,16 +255,11 @@ impl HyperZipApp {
                                                     let task = &self.queue[task_idx];
                                                     (
                                                         task.id,
-                                                        task.state
-                                                            == QueueTaskState::Running
-                                                            || task.state
-                                                                == QueueTaskState::Queued,
+                                                        task.state == QueueTaskState::Running
+                                                            || task.state == QueueTaskState::Queued,
                                                         task.is_finished(),
                                                         task.result_path.clone(),
-                                                        matches!(
-                                                            task.op,
-                                                            QueueOp::Compress { .. }
-                                                        ),
+                                                        matches!(task.op, QueueOp::Compress { .. }),
                                                     )
                                                 };
                                                 if is_finished
@@ -316,7 +307,12 @@ impl HyperZipApp {
                                                 {
                                                     self.cancel_task(task_id);
                                                 }
-                                                theme::state_chip(ui, &pal, &state_str, state_color);
+                                                theme::state_chip(
+                                                    ui,
+                                                    &pal,
+                                                    &state_str,
+                                                    state_color,
+                                                );
                                             },
                                         );
                                     });
@@ -358,7 +354,7 @@ impl HyperZipApp {
 
                 // ---- Footer (`.hz-modal-footer`): clear finished + close ----
                 theme::settings_divider(ui, &pal);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::modal_actions(ui, |ui| {
                     if theme::btn(ui, &pal, theme::Btn::new(tr(lang, Msg::BtnClose))).clicked() {
                         footer_close = true;
                     }

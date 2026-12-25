@@ -8,13 +8,19 @@
 use egui::{Context, FontData, FontDefinitions, FontFamily};
 
 #[cfg(windows)]
-use windows::Win32::Storage::FileSystem::GetFileAttributesW;
-#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::GetFileAttributesW;
 
 /// Fallback file list used when the system-default font cannot be queried or resolved.
-const FALLBACK_UI_FILES: &[&str] = &[r"C:\Windows\Fonts\SegUIVar.ttf", r"C:\Windows\Fonts\segoeui.ttf"];
-const FALLBACK_MONO_FILES: &[&str] = &[r"C:\Windows\Fonts\CascadiaMono.ttf", r"C:\Windows\Fonts\consola.ttf"];
+const FALLBACK_UI_FILES: &[&str] = &[
+    r"C:\Windows\Fonts\SegUIVar.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
+];
+const FALLBACK_MONO_FILES: &[&str] = &[
+    r"C:\Windows\Fonts\CascadiaMono.ttf",
+    r"C:\Windows\Fonts\consola.ttf",
+];
 
 const CJK_FILES: &[&str] = &[
     r"C:\Windows\Fonts\msyh.ttc",
@@ -23,7 +29,10 @@ const CJK_FILES: &[&str] = &[
     r"C:\Windows\Fonts\simhei.ttf",
     r"C:\Windows\Fonts\simsun.ttc",
 ];
-const SYM_FILES: &[&str] = &[r"C:\Windows\Fonts\seguisym.ttf", r"C:\Windows\Fonts\seguiemj.ttf"];
+const SYM_FILES: &[&str] = &[
+    r"C:\Windows\Fonts\seguisym.ttf",
+    r"C:\Windows\Fonts\seguiemj.ttf",
+];
 
 // ----------------------------------------------------------------------------------
 // System default font query
@@ -40,8 +49,10 @@ pub fn system_default_font_name() -> Option<String> {
     };
 
     unsafe {
-        let mut ncm = NONCLIENTMETRICSW::default();
-        ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        let mut ncm = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
         SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             ncm.cbSize,
@@ -53,7 +64,11 @@ pub fn system_default_font_name() -> Option<String> {
         let chars = &lf.lfFaceName;
         let len = chars.iter().position(|c| *c == 0).unwrap_or(chars.len());
         let name = String::from_utf16_lossy(&chars[..len]);
-        if name.is_empty() { None } else { Some(name) }
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
 }
 
@@ -103,14 +118,18 @@ fn resolve_family_to_file(family: &str) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     for e in entries.flatten() {
         let path = e.path();
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else { continue };
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if !ext.eq_ignore_ascii_case("ttf")
             && !ext.eq_ignore_ascii_case("ttc")
             && !ext.eq_ignore_ascii_case("otf")
         {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         if let Some(name) = read_font_family_name(&bytes) {
             if candidates.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
                 return Some(path.to_string_lossy().into_owned());

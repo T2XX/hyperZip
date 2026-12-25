@@ -46,7 +46,11 @@ struct SizeRange {
 
 impl SizeRange {
     fn matches(&self, entry: &ArchiveEntry) -> bool {
-        let v = if self.packed { entry.compressed_size } else { entry.size };
+        let v = if self.packed {
+            entry.compressed_size
+        } else {
+            entry.size
+        };
         if let Some(lo) = self.min {
             if v < lo {
                 return false;
@@ -273,8 +277,9 @@ impl CompiledFilter {
                                     PathScope::Name => target,
                                     PathScope::FullPath => {
                                         // Materialize on first use within this entry.
-                                        full_lowered
-                                            .get_or_insert_with(|| full_hay(*case_sensitive, raw_full));
+                                        full_lowered.get_or_insert_with(|| {
+                                            full_hay(*case_sensitive, raw_full)
+                                        });
                                         full_lowered.as_deref().unwrap()
                                     }
                                 };
@@ -284,8 +289,9 @@ impl CompiledFilter {
                                 let hay = match term.scope {
                                     PathScope::Name => target,
                                     PathScope::FullPath => {
-                                        full_lowered
-                                            .get_or_insert_with(|| full_hay(*case_sensitive, raw_full));
+                                        full_lowered.get_or_insert_with(|| {
+                                            full_hay(*case_sensitive, raw_full)
+                                        });
                                         full_lowered.as_deref().unwrap()
                                     }
                                 };
@@ -305,7 +311,11 @@ impl CompiledFilter {
                             TermKind::Size(range) => range.matches(entry),
                             TermKind::Date(range) => range.matches(entry),
                         };
-                        if term.negated { !hit } else { hit }
+                        if term.negated {
+                            !hit
+                        } else {
+                            hit
+                        }
                     })
                 })
             }
@@ -325,10 +335,7 @@ fn matches_type(filter: EntryTypeFilter, is_dir: bool) -> bool {
 #[inline]
 fn entry_name(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
-    trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
 }
 
 #[inline]
@@ -432,8 +439,8 @@ fn parse_term(raw: &str, case_sensitive: bool) -> Option<CompiledTerm> {
     }
 
     // size:>1mb / size:1kb..10mb / pisize:>512k
-    if let Some(spec) = strip_modifier(&lower_body, "size:")
-        .or_else(|| strip_modifier(&lower_body, "pisize:"))
+    if let Some(spec) =
+        strip_modifier(&lower_body, "size:").or_else(|| strip_modifier(&lower_body, "pisize:"))
     {
         let packed = lower_body.starts_with("pisize:");
         if let Some(range) = parse_size_range(spec) {
@@ -736,7 +743,7 @@ fn parse_date_ts(s: &str) -> Option<i64> {
 /// Cheap proleptic-Gregorian unix-seconds approximation (good enough for day-range compares).
 fn ymd_to_ts(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> i64 {
     let days = days_from_civil(y, m, d);
-    (days as i64) * 86400 + (hh as i64) * 3600 + (mm as i64) * 60 + (ss as i64)
+    days * 86400 + (hh as i64) * 3600 + (mm as i64) * 60 + (ss as i64)
 }
 
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
@@ -752,13 +759,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
+        2 if ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) => 29,
         _ => 28,
     }
 }
@@ -920,7 +921,12 @@ mod tests {
         let now = chrono::Local::now();
         let today = format!("{} 09:30:00", now.format("%Y-%m-%d"));
         assert!(f.matches(&make_entry("now.log", false, 1, Some(&today))));
-        assert!(!f.matches(&make_entry("old.log", false, 1, Some("2020-01-01 00:00:00"))));
+        assert!(!f.matches(&make_entry(
+            "old.log",
+            false,
+            1,
+            Some("2020-01-01 00:00:00")
+        )));
 
         let f = CompiledFilter::compile("dm:2020-01-01..2020-12-31", default_opts());
         assert!(f.matches(&make_entry("a.log", false, 1, Some("2020-06-15 12:00:00"))));

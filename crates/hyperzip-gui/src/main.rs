@@ -7,8 +7,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
-mod filter;
 mod ui;
+use hyperzip_gui::filter;
 
 use app::{HyperZipApp, LaunchAction};
 use hyperzip_win::shell_batch::coalesce_shell_batch;
@@ -61,7 +61,7 @@ fn parse_launch_action() -> LaunchAction {
         let arg = args[i].as_str();
         match arg {
             "--portable" => {
-                std::env::set_var("HYPERZIP_PORTABLE", "1");
+                hyperzip_core::config::set_portable_mode(true);
                 i += 1;
             }
             "--register-shell" => {
@@ -105,6 +105,41 @@ fn parse_launch_action() -> LaunchAction {
                 }
                 i = next;
             }
+            "--add-each-zip" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::QuickAddEachZip(paths);
+                }
+                i = next;
+            }
+            "--add-each-7z" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::QuickAddEach7z(paths);
+                }
+                i = next;
+            }
+            "--extract-each" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::ExtractEach(paths);
+                }
+                i = next;
+            }
+            "--convert-to-7z" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::ConvertBatchTo7z(paths);
+                }
+                i = next;
+            }
+            "--convert-to-tar-zst" | "--convert-to-tar.zst" => {
+                let (paths, next) = collect_path_args(&args, i + 1);
+                if !paths.is_empty() {
+                    action = LaunchAction::ConvertBatchToTarZst(paths);
+                }
+                i = next;
+            }
             "--add-dialog" => {
                 let (paths, next) = collect_path_args(&args, i + 1);
                 if !paths.is_empty() {
@@ -141,7 +176,8 @@ fn main() -> eframe::Result<()> {
     let mut launch_action = parse_launch_action();
 
     // 用户语言需要在创建窗口 / 弹出原生对话框之前确定，否则初始标题会固定成简体中文。
-    let ui_lang = hyperzip_core::config::HyperConfig::load().language;
+    let boot_cfg = hyperzip_core::config::HyperConfig::load();
+    let ui_lang = boot_cfg.language;
 
     // Headless shell registration helper & cross-process multi-select batch coalescing
     match launch_action {
@@ -150,7 +186,11 @@ fn main() -> eframe::Result<()> {
                 let dir = exe.parent().unwrap_or_else(|| std::path::Path::new("."));
                 let cli = dir.join("hzip.exe");
                 let dll = dir.join("hyperzip_shell.dll");
-                let dll_opt = if dll.exists() { Some(dll.as_path()) } else { None };
+                let dll_opt = if dll.exists() {
+                    Some(dll.as_path())
+                } else {
+                    None
+                };
                 let cfg = hyperzip_core::config::HyperConfig::load();
                 let builtin: Vec<hyperzip_win::shell_reg::BuiltinItemOverride> = cfg
                     .shell_builtin_overrides
@@ -194,16 +234,43 @@ fn main() -> eframe::Result<()> {
             Some(merged) => launch_action = LaunchAction::QuickAdd7z(merged),
             None => return Ok(()),
         },
+        LaunchAction::QuickAddEachZip(paths) => match coalesce_shell_batch("add_each_zip", paths) {
+            Some(merged) => launch_action = LaunchAction::QuickAddEachZip(merged),
+            None => return Ok(()),
+        },
+        LaunchAction::QuickAddEach7z(paths) => match coalesce_shell_batch("add_each_7z", paths) {
+            Some(merged) => launch_action = LaunchAction::QuickAddEach7z(merged),
+            None => return Ok(()),
+        },
         LaunchAction::AddDialog(paths) => match coalesce_shell_batch("add_dialog", paths) {
             Some(merged) => launch_action = LaunchAction::AddDialog(merged),
             None => return Ok(()),
         },
+        LaunchAction::ExtractEach(paths) => match coalesce_shell_batch("extract_each", paths) {
+            Some(merged) => launch_action = LaunchAction::ExtractEach(merged),
+            None => return Ok(()),
+        },
+        LaunchAction::SmartExtract(paths) => match coalesce_shell_batch("smart_extract", paths) {
+            Some(merged) => launch_action = LaunchAction::SmartExtract(merged),
+            None => return Ok(()),
+        },
+        LaunchAction::ConvertBatchTo7z(paths) => match coalesce_shell_batch("convert_7z", paths) {
+            Some(merged) => launch_action = LaunchAction::ConvertBatchTo7z(merged),
+            None => return Ok(()),
+        },
+        LaunchAction::ConvertBatchToTarZst(paths) => {
+            match coalesce_shell_batch("convert_tar_zst", paths) {
+                Some(merged) => launch_action = LaunchAction::ConvertBatchToTarZst(merged),
+                None => return Ok(()),
+            }
+        }
         LaunchAction::ExtractTo(archives) if !archives.is_empty() => {
             let archive = archives[0].clone();
             let lang = ui_lang;
-            let mut dlg = rfd::FileDialog::new().set_title(
-                crate::ui::i18n::tr(lang, crate::ui::i18n::Msg::PickDestFolderTitle),
-            );
+            let mut dlg = rfd::FileDialog::new().set_title(crate::ui::i18n::tr(
+                lang,
+                crate::ui::i18n::Msg::PickDestFolderTitle,
+            ));
             if let Some(parent) = archive.parent() {
                 dlg = dlg.set_directory(parent);
             }
@@ -217,6 +284,16 @@ fn main() -> eframe::Result<()> {
         _ => {}
     }
 
+    // 用户勾选过的扩展名在每次正常启动时重新绑定当前可执行文件，
+    // 使升级 / 移动安装目录后默认打开方式依然指向本程序。
+    if matches!(launch_action, LaunchAction::Normal) && !boot_cfg.default_archive_exts.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            for ext in &boot_cfg.default_archive_exts {
+                let _ = hyperzip_win::shell_reg::set_default_for_extension(ext, &exe);
+            }
+        }
+    }
+
     let is_quick_shell_task = matches!(
         launch_action,
         LaunchAction::SmartExtract(_)
@@ -224,6 +301,9 @@ fn main() -> eframe::Result<()> {
             | LaunchAction::ExtractToDest { .. }
             | LaunchAction::QuickAddZip(_)
             | LaunchAction::QuickAdd7z(_)
+            | LaunchAction::QuickAddEachZip(_)
+            | LaunchAction::QuickAddEach7z(_)
+            | LaunchAction::ExtractEach(_)
     );
 
     let window_title = {
@@ -282,7 +362,11 @@ fn main() -> eframe::Result<()> {
         "HyperZip",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(HyperZipApp::new(cc, launch_action, launch_instant)))
+            Ok(Box::new(HyperZipApp::new(
+                cc,
+                launch_action,
+                launch_instant,
+            )))
         }),
     )
 }

@@ -34,7 +34,9 @@ impl QueueOp {
     pub fn label(&self, lang: hyperzip_core::config::Language) -> String {
         use crate::ui::i18n::{tr, Msg};
         match self {
-            QueueOp::Compress { out_path, inputs, .. } => {
+            QueueOp::Compress {
+                out_path, inputs, ..
+            } => {
                 let name = out_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -47,7 +49,9 @@ impl QueueOp {
                         .replace("{name}", &name)
                 }
             }
-            QueueOp::Extract { archive_path, dest, .. } => {
+            QueueOp::Extract {
+                archive_path, dest, ..
+            } => {
                 let name = archive_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -240,8 +244,8 @@ impl HyperZipApp {
             let lang = self.config.language;
             use crate::ui::i18n::{tr, Msg};
             let _ = hyperzip_win::toast::show_toast(
-                &tr(lang, Msg::ShutdownNotifyTitle),
-                &tr(lang, Msg::ShutdownNotifyBody),
+                tr(lang, Msg::ShutdownNotifyTitle),
+                tr(lang, Msg::ShutdownNotifyBody),
             );
         }
     }
@@ -260,10 +264,10 @@ impl HyperZipApp {
             QueueTaskState::Queued => {
                 task.state = QueueTaskState::Cancelled;
                 task.finished_at = Some(std::time::Instant::now());
-                task.result_message = Some(crate::ui::i18n::tr(
-                    self.config.language,
-                    crate::ui::i18n::Msg::CancelResult,
-                ).to_string());
+                task.result_message = Some(
+                    crate::ui::i18n::tr(self.config.language, crate::ui::i18n::Msg::CancelResult)
+                        .to_string(),
+                );
             }
             _ => {}
         }
@@ -304,7 +308,11 @@ impl HyperZipApp {
                         task.progress = Some(event);
                     }
                 }
-                QueueWorkerMsg::Done { id, message, result_path } => {
+                QueueWorkerMsg::Done {
+                    id,
+                    message,
+                    result_path,
+                } => {
                     if let Some(task) = self.queue.iter_mut().find(|t| t.id == id) {
                         task.state = if task.cancel_token.is_cancelled() {
                             QueueTaskState::Cancelled
@@ -367,7 +375,11 @@ fn spawn_queue_task(
     });
 
     std::thread::spawn(move || match op {
-        QueueOp::Compress { out_path, inputs, mut opts } => {
+        QueueOp::Compress {
+            out_path,
+            inputs,
+            mut opts,
+        } => {
             opts.core_mode = core_mode;
             match HyperEngine::compress(&out_path, &inputs, &opts, &cancel, Some(&cb)) {
                 Ok(rep) => {
@@ -396,7 +408,11 @@ fn spawn_queue_task(
                 }
             }
         }
-        QueueOp::Extract { archive_path, dest, mut opts } => {
+        QueueOp::Extract {
+            archive_path,
+            dest,
+            mut opts,
+        } => {
             opts.core_mode = core_mode;
             match HyperEngine::extract(&archive_path, &dest, &opts, &cancel, Some(&cb)) {
                 Ok(rep) => {
