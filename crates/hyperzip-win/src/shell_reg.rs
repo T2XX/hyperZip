@@ -55,7 +55,7 @@ pub struct BuiltinItemOverride {
     pub submenu: String,
 }
 
-/// The 7 built-in HyperZip context-menu verbs, in their default order.
+/// The 11 built-in HyperZip context-menu verbs, in their default order.
 ///
 /// Tuple layout: `(verb_key, default_label, command_template_uses_%1, files_only)`.
 /// `command_template` should contain `%1` where the selected path is substituted.
@@ -128,7 +128,7 @@ pub const ASSOCIABLE_EXTENSIONS: &[&str] = &[
 /// Register HyperZip Windows context menu (cascading submenu + optional Win11 COM InprocServer32)
 /// and optionally associate archive extensions with `gui_exe`.
 ///
-/// `builtin_overrides` controls which of the 7 built-in verbs appear, their order, and whether
+/// `builtin_overrides` controls which of the 11 built-in verbs appear, their order, and whether
 /// they are nested under a second-level submenu group. `custom_items` are extra user-defined
 /// leaf verbs appended on top.
 pub fn register_shell_integration(

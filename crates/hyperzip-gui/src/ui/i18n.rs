@@ -269,10 +269,14 @@ pub enum Msg {
     ShellUnregisterFailed,
     BuiltinShellItems,
     SaveShellTip,
-    // Localized labels for the 7 built-in shell verbs (parity with Standard).
+    // Localized labels for the 11 built-in shell verbs (parity with Standard).
     ShellVerbSmartExtract,
+    ShellVerbExtractEach,
     ShellVerbExtractTo,
     ShellVerbAddZip,
+    ShellVerbAddEachZip,
+    ShellVerbConvert7z,
+    ShellVerbConvertTarZst,
     ShellVerbAdd7z,
     ShellVerbAddCustom,
     ShellVerbHash,

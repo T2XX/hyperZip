@@ -295,8 +295,12 @@ impl HyperZipApp {
             let verb_label = |v: &str| -> &'static str {
                 match v {
                     "01_smart_extract" => tr(lang, Msg::ShellVerbSmartExtract),
+                    "02_extract_each" => tr(lang, Msg::ShellVerbExtractEach),
                     "03_extract_to" => tr(lang, Msg::ShellVerbExtractTo),
                     "04_add_zip" => tr(lang, Msg::ShellVerbAddZip),
+                    "04b_add_each_zip" => tr(lang, Msg::ShellVerbAddEachZip),
+                    "04c_convert_7z" => tr(lang, Msg::ShellVerbConvert7z),
+                    "04d_convert_tar_zst" => tr(lang, Msg::ShellVerbConvertTarZst),
                     "05_add_7z" => tr(lang, Msg::ShellVerbAdd7z),
                     "06_add_custom" => tr(lang, Msg::ShellVerbAddCustom),
                     "07_hash" => tr(lang, Msg::ShellVerbHash),
@@ -417,7 +421,17 @@ impl HyperZipApp {
                     {
                         reorder = Some((vis, 1));
                     }
-                    ui.checkbox(&mut enabled, verb_label(&verb));
+                    // 固定标签列宽，使各行的分组下拉框在右侧对齐。
+                    const DROPDOWN_W: f32 = 170.0;
+                    let label_w = (ui.available_width() - DROPDOWN_W - ui.spacing().item_spacing.x)
+                        .max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_w, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.checkbox(&mut enabled, verb_label(&verb));
+                        },
+                    );
                     if enabled
                         != self
                             .config
@@ -440,7 +454,7 @@ impl HyperZipApp {
                         ui,
                         pal,
                         ("shell_group_sel", verb.as_str()),
-                        170.0,
+                        DROPDOWN_W,
                         sel,
                         &opt_refs,
                     ) {
