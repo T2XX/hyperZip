@@ -33,7 +33,9 @@ pub fn scan_buffer_amsi(content_name: &str, data: &[u8]) -> ScanVerdict {
         use core::ffi::c_void;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::FreeLibrary;
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
 
         if data.is_empty() {
             return ScanVerdict::Clean;
@@ -61,7 +63,11 @@ pub fn scan_buffer_amsi(content_name: &str, data: &[u8]) -> ScanVerdict {
 
         unsafe {
             let dll_name: Vec<u16> = "amsi.dll\0".encode_utf16().collect();
-            let module = match LoadLibraryW(PCWSTR(dll_name.as_ptr())) {
+            let module = match LoadLibraryExW(
+                PCWSTR(dll_name.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            ) {
                 Ok(m) => m,
                 Err(_) => {
                     return ScanVerdict::Unavailable {
@@ -232,7 +238,10 @@ pub fn scan_file_defender(target_path: &Path) -> ScanVerdict {
                     0 => ScanVerdict::Clean,
                     2 => ScanVerdict::Malicious {
                         detail: if combined.is_empty() {
-                            format!("Windows Defender detected a threat in '{}'", target_path.display())
+                            format!(
+                                "Windows Defender detected a threat in '{}'",
+                                target_path.display()
+                            )
                         } else {
                             combined
                         },

@@ -15,11 +15,9 @@ pub fn preallocate_file(file: &File, size: u64) -> io::Result<()> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            SetEndOfFile, SetFilePointerEx, FILE_BEGIN,
-        };
+        use windows::Win32::Storage::FileSystem::{SetEndOfFile, SetFilePointerEx, FILE_BEGIN};
 
-        let handle = HANDLE(file.as_raw_handle() as *mut core::ffi::c_void);
+        let handle = HANDLE(file.as_raw_handle());
         unsafe {
             let mut new_pos = 0i64;
             if SetFilePointerEx(handle, size as i64, Some(&mut new_pos), FILE_BEGIN).is_ok() {

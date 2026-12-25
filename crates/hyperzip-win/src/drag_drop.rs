@@ -5,9 +5,9 @@
 //! or Desktop with on-demand decompression via COM `IStream` without pre-extracting
 //! the entire archive to a temporary folder.
 
-use crate::WinResult;
 #[cfg(not(windows))]
 use crate::WinError;
+use crate::WinResult;
 use std::sync::Arc;
 
 /// Descriptor of a virtual file offered during an OLE drag-and-drop operation.
@@ -61,10 +61,11 @@ mod win_impl {
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
         DV_E_LINDEX, E_NOTIMPL, FILETIME, S_FALSE, S_OK,
     };
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::System::Com::{
         IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
-        IEnumSTATDATA, IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
-        STGMEDIUM_0, TYMED_HGLOBAL, TYMED_ISTREAM,
+        IEnumSTATDATA, IStream, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0,
+        TYMED_HGLOBAL, TYMED_ISTREAM,
     };
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::System::Memory::{
@@ -77,13 +78,10 @@ mod win_impl {
     use windows::Win32::UI::Shell::{
         SHCreateMemStream, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW,
     };
-    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 
     fn cf_file_descriptor() -> u16 {
         static CF: OnceLock<u16> = OnceLock::new();
-        *CF.get_or_init(|| unsafe {
-            RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16
-        })
+        *CF.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16 })
     }
 
     fn cf_file_contents() -> u16 {
@@ -121,12 +119,7 @@ mod win_impl {
     }
 
     impl IEnumFORMATETC_Impl for FormatEnumerator_Impl {
-        fn Next(
-            &self,
-            celt: u32,
-            rgelt: *mut FORMATETC,
-            pceltfetched: *mut u32,
-        ) -> HRESULT {
+        fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
             let mut fetched = 0u32;
             for i in 0..celt {
                 let idx = self.index.load(std::sync::atomic::Ordering::SeqCst);
@@ -136,8 +129,7 @@ mod win_impl {
                 unsafe {
                     *rgelt.add(i as usize) = self.formats[idx];
                 }
-                self.index
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 fetched += 1;
             }
             if !pceltfetched.is_null() {
@@ -155,8 +147,10 @@ mod win_impl {
         fn Skip(&self, celt: u32) -> windows::core::Result<()> {
             let cur = self.index.load(std::sync::atomic::Ordering::SeqCst);
             let next = cur.saturating_add(celt as usize);
-            self.index
-                .store(next.min(self.formats.len()), std::sync::atomic::Ordering::SeqCst);
+            self.index.store(
+                next.min(self.formats.len()),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             if next <= self.formats.len() {
                 Ok(())
             } else {
@@ -207,16 +201,18 @@ mod win_impl {
                 let items_ptr = base_fgd.add(header_size) as *mut FILEDESCRIPTORW;
 
                 for (idx, item) in self.items.iter().enumerate() {
-                    let mut fd = FILEDESCRIPTORW::default();
-                    fd.dwFlags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0) as u32;
-                    fd.dwFileAttributes = if item.is_dir {
-                        FILE_ATTRIBUTE_DIRECTORY.0
-                    } else {
-                        FILE_ATTRIBUTE_NORMAL.0
+                    let mut fd = FILEDESCRIPTORW {
+                        dwFlags: (FD_ATTRIBUTES.0 | FD_FILESIZE.0) as u32,
+                        dwFileAttributes: if item.is_dir {
+                            FILE_ATTRIBUTE_DIRECTORY.0
+                        } else {
+                            FILE_ATTRIBUTE_NORMAL.0
+                        },
+                        nFileSizeHigh: (item.size >> 32) as u32,
+                        nFileSizeLow: (item.size & 0xFFFF_FFFF) as u32,
+                        ftLastWriteTime: FILETIME::default(),
+                        ..Default::default()
                     };
-                    fd.nFileSizeHigh = (item.size >> 32) as u32;
-                    fd.nFileSizeLow = (item.size & 0xFFFF_FFFF) as u32;
-                    fd.ftLastWriteTime = FILETIME::default();
 
                     let win_path = item.relative_path.replace('/', "\\");
                     let utf16: Vec<u16> = win_path.encode_utf16().take(259).collect();
@@ -269,14 +265,10 @@ mod win_impl {
     impl IDataObject_Impl for VirtualFileDataObject_Impl {
         fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
             let fmt = unsafe { &*pformatetcin };
-            if fmt.cfFormat == cf_file_descriptor()
-                && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
-            {
+            if fmt.cfFormat == cf_file_descriptor() && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
                 return self.build_descriptor_hglobal();
             }
-            if fmt.cfFormat == cf_file_contents()
-                && (fmt.tymed & TYMED_ISTREAM.0 as u32) != 0
-            {
+            if fmt.cfFormat == cf_file_contents() && (fmt.tymed & TYMED_ISTREAM.0 as u32) != 0 {
                 return self.build_contents_stream(fmt.lindex);
             }
             Err(Error::from(DV_E_FORMATETC))
@@ -292,14 +284,10 @@ mod win_impl {
 
         fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
             let fmt = unsafe { &*pformatetc };
-            if fmt.cfFormat == cf_file_descriptor()
-                && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0
-            {
+            if fmt.cfFormat == cf_file_descriptor() && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
                 return S_OK;
             }
-            if fmt.cfFormat == cf_file_contents()
-                && (fmt.tymed & TYMED_ISTREAM.0 as u32) != 0
-            {
+            if fmt.cfFormat == cf_file_contents() && (fmt.tymed & TYMED_ISTREAM.0 as u32) != 0 {
                 return S_OK;
             }
             DV_E_FORMATETC
@@ -389,7 +377,10 @@ mod win_impl {
             } else if hr == DRAGDROP_S_CANCEL {
                 Ok(false)
             } else {
-                Err(WinError::Api(format!("DoDragDrop returned HRESULT {:?}", hr)))
+                Err(WinError::Api(format!(
+                    "DoDragDrop returned HRESULT {:?}",
+                    hr
+                )))
             }
         }
     }

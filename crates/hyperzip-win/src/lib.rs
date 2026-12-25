@@ -19,6 +19,7 @@ pub mod dpapi;
 pub mod drag_drop;
 pub mod fs_io;
 pub mod hello;
+pub mod lzms;
 pub mod motw;
 pub mod power;
 pub mod shell_batch;

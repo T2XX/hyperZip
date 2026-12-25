@@ -5,9 +5,7 @@ pub fn is_system_dark_mode() -> bool {
     #[cfg(windows)]
     {
         use windows::core::w;
-        use windows::Win32::System::Registry::{
-            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-        };
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
         unsafe {
             let mut value: u32 = 1;
@@ -59,9 +57,7 @@ pub fn system_accent_color() -> Option<(u8, u8, u8)> {
     #[cfg(windows)]
     {
         use windows::core::w;
-        use windows::Win32::System::Registry::{
-            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-        };
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
         unsafe {
             let mut value: u32 = 0;

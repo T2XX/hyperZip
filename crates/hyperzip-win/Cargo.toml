@@ -3,7 +3,7 @@ name = "hyperzip-win"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Windows 10/11 native OS integration layer for HyperZip (P/E cores, DPAPI, ITaskbarList3, IDataObject, SetEndOfFile, Shell Registration)"
 
 [dependencies]

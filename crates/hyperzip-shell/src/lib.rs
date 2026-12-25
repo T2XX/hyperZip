@@ -14,9 +14,7 @@ use windows::core::{implement, Error, Interface, GUID, HRESULT, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HMODULE, S_FALSE, S_OK,
 };
-use windows::Win32::System::Com::{
-    CoTaskMemAlloc, IBindCtx, IClassFactory, IClassFactory_Impl,
-};
+use windows::Win32::System::Com::{CoTaskMemAlloc, IBindCtx, IClassFactory, IClassFactory_Impl};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -106,10 +104,64 @@ fn extract_selected_paths(psiitemarray: Option<&IShellItemArray>) -> Vec<PathBuf
     paths
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellLang {
+    ZhCn,
+    EnUs,
+    JaJp,
+}
+
+/// Extract the `"language"` value from `hyperzip.json` without pulling in `serde_json`
+/// (keeps `hyperzip_shell.dll` minimal).
+fn parse_language_from_json(text: &str) -> Option<ShellLang> {
+    let key_idx = text.find("\"language\"")?;
+    let after_key = &text[key_idx + "\"language\"".len()..];
+    let colon_idx = after_key.find(':')?;
+    let after_colon = after_key[colon_idx + 1..].trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let end_quote = rest.find('"')?;
+    let val = rest[..end_quote].trim().to_ascii_lowercase();
+    match val.as_str() {
+        "zh-cn" | "zh_cn" | "zh" => Some(ShellLang::ZhCn),
+        "en-us" | "en_us" | "en" => Some(ShellLang::EnUs),
+        "ja-jp" | "ja_jp" | "ja" => Some(ShellLang::JaJp),
+        _ => None,
+    }
+}
+
+fn detect_shell_language() -> ShellLang {
+    let mut candidates = Vec::with_capacity(3);
+    let gui_path = gui_exe_path();
+    if let Some(dir) = gui_path.parent() {
+        candidates.push(dir.join("hyperzip.json"));
+    }
+    let dll_dir = dll_directory();
+    candidates.push(dll_dir.join("hyperzip.json"));
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("HyperZip")
+                .join("hyperzip.json"),
+        );
+    }
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(lang) = parse_language_from_json(&text) {
+                return lang;
+            }
+        }
+    }
+    ShellLang::ZhCn
+}
+
 #[derive(Clone, Copy)]
 enum SubAction {
     SmartExtract,
+    ExtractEach,
+    Convert7z,
+    ConvertTarZst,
     AddZip,
+    AddEachZip,
     Add7z,
     VerifyHash,
     OpenGui,
@@ -117,6 +169,7 @@ enum SubAction {
 
 impl SubAction {
     fn title(&self, paths: &[PathBuf]) -> String {
+        let lang = detect_shell_language();
         let label_name = if paths.len() > 1 {
             paths
                 .first()
@@ -139,19 +192,53 @@ impl SubAction {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("archive")
         };
-        match self {
-            Self::SmartExtract => "智能解压到此处 (Smart Extract)".to_string(),
-            Self::AddZip => format!("添加到 \"{label_name}.zip\""),
-            Self::Add7z => format!("添加到 \"{label_name}.7z\" (极限压缩)"),
-            Self::VerifyHash => "校验哈希 (BLAKE3 / SHA-256)".to_string(),
-            Self::OpenGui => "用 HyperZip 打开".to_string(),
+        match (self, lang) {
+            (Self::SmartExtract, ShellLang::ZhCn) => "智能解压到此处 (Smart Extract)".to_string(),
+            (Self::SmartExtract, ShellLang::EnUs) => "Smart Extract Here".to_string(),
+            (Self::SmartExtract, ShellLang::JaJp) => "ここにスマート展開".to_string(),
+
+            (Self::ExtractEach, ShellLang::ZhCn) => "分别解压到同名文件夹".to_string(),
+            (Self::ExtractEach, ShellLang::EnUs) => "Extract Each to Folder".to_string(),
+            (Self::ExtractEach, ShellLang::JaJp) => "それぞれ同名フォルダに展開".to_string(),
+
+            (Self::Convert7z, ShellLang::ZhCn) => "批量转换为 .7z".to_string(),
+            (Self::Convert7z, ShellLang::EnUs) => "Convert to .7z (Batch)".to_string(),
+            (Self::Convert7z, ShellLang::JaJp) => ".7z に一括変換".to_string(),
+
+            (Self::ConvertTarZst, ShellLang::ZhCn) => "批量转换为 .tar.zst".to_string(),
+            (Self::ConvertTarZst, ShellLang::EnUs) => "Convert to .tar.zst (Batch)".to_string(),
+            (Self::ConvertTarZst, ShellLang::JaJp) => ".tar.zst に一括変換".to_string(),
+
+            (Self::AddZip, ShellLang::ZhCn) => format!("添加到 \"{label_name}.zip\""),
+            (Self::AddZip, ShellLang::EnUs) => format!("Add to \"{label_name}.zip\""),
+            (Self::AddZip, ShellLang::JaJp) => format!("\"{label_name}.zip\" に追加"),
+
+            (Self::AddEachZip, ShellLang::ZhCn) => "分别压缩为独立 .zip".to_string(),
+            (Self::AddEachZip, ShellLang::EnUs) => "Compress Each to Separate .zip".to_string(),
+            (Self::AddEachZip, ShellLang::JaJp) => "それぞれ個別の .zip に圧縮".to_string(),
+
+            (Self::Add7z, ShellLang::ZhCn) => format!("添加到 \"{label_name}.7z\" (极限压缩)"),
+            (Self::Add7z, ShellLang::EnUs) => format!("Add to \"{label_name}.7z\" (Ultra)"),
+            (Self::Add7z, ShellLang::JaJp) => format!("\"{label_name}.7z\" に追加 (最高圧縮)"),
+
+            (Self::VerifyHash, ShellLang::ZhCn) => "校验哈希 (BLAKE3 / SHA-256)".to_string(),
+            (Self::VerifyHash, ShellLang::EnUs) => "Verify Hash (BLAKE3 / SHA-256)".to_string(),
+            (Self::VerifyHash, ShellLang::JaJp) => "ハッシュ検証 (BLAKE3 / SHA-256)".to_string(),
+
+            (Self::OpenGui, ShellLang::ZhCn) => "用 HyperZip 打开".to_string(),
+            (Self::OpenGui, ShellLang::EnUs) => "Open with HyperZip".to_string(),
+            (Self::OpenGui, ShellLang::JaJp) => "HyperZip で開く".to_string(),
         }
     }
 
     fn guid(&self) -> GUID {
         match self {
             Self::SmartExtract => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D91),
+            Self::ExtractEach => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D97),
+            Self::Convert7z => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D9A),
+            Self::ConvertTarZst => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D9B),
             Self::AddZip => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D93),
+            Self::AddEachZip => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D98),
             Self::Add7z => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D94),
             Self::VerifyHash => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D95),
             Self::OpenGui => GUID::from_u128(0x8D4A3F12_6C9E_4B21_9A55_7E2F0C8B1D96),
@@ -164,36 +251,40 @@ impl SubAction {
         }
         // Prefer standalone GUI executable (zero console black box); fallback to lowercase name
         let gui = gui_exe_path();
+        let mut cmd = Command::new(&gui);
 
         match self {
             Self::SmartExtract => {
-                for p in paths {
-                    let _ = Command::new(&gui).arg("--smart-extract").arg(p).spawn();
-                }
+                // Pass all selected archives in a single process so GUI queues/batches them
+                // cleanly instead of spawning N separate windows.
+                cmd.arg("--smart-extract").args(paths);
+            }
+            Self::ExtractEach => {
+                cmd.arg("--extract-each").args(paths);
+            }
+            Self::Convert7z => {
+                cmd.arg("--convert-to-7z").args(paths);
+            }
+            Self::ConvertTarZst => {
+                cmd.arg("--convert-to-tar-zst").args(paths);
             }
             Self::AddZip => {
-                let mut cmd = Command::new(&gui);
-                cmd.arg("--add-zip");
-                for p in paths {
-                    cmd.arg(p);
-                }
-                let _ = cmd.spawn();
+                cmd.arg("--add-zip").args(paths);
+            }
+            Self::AddEachZip => {
+                cmd.arg("--add-each-zip").args(paths);
             }
             Self::Add7z => {
-                let mut cmd = Command::new(&gui);
-                cmd.arg("--add-7z");
-                for p in paths {
-                    cmd.arg(p);
-                }
-                let _ = cmd.spawn();
+                cmd.arg("--add-7z").args(paths);
             }
             Self::VerifyHash => {
-                let _ = Command::new(&gui).arg("--hash").arg(&paths[0]).spawn();
+                cmd.arg("--hash").args(paths);
             }
             Self::OpenGui => {
-                let _ = Command::new(&gui).arg(&paths[0]).spawn();
+                cmd.args(paths);
             }
         }
+        let _ = cmd.spawn();
     }
 }
 
@@ -354,7 +445,11 @@ impl IExplorerCommand_Impl for HyperZipRootCommand_Impl {
     fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
         let commands: Vec<IExplorerCommand> = [
             SubAction::SmartExtract,
+            SubAction::ExtractEach,
+            SubAction::Convert7z,
+            SubAction::ConvertTarZst,
             SubAction::AddZip,
+            SubAction::AddEachZip,
             SubAction::Add7z,
             SubAction::VerifyHash,
             SubAction::OpenGui,
@@ -401,6 +496,8 @@ impl IClassFactory_Impl for HyperZipClassFactory_Impl {
     }
 }
 
+/// # Safety
+/// Must be called by the Windows COM runtime with valid (or null-checked) `rclsid`, `riid`, and `ppv` pointers.
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -418,6 +515,8 @@ pub unsafe extern "system" fn DllGetClassObject(
     factory.query(riid, ppv)
 }
 
+/// # Safety
+/// Must be called by the Windows COM runtime to query whether the DLL can be unloaded.
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     if DLL_REF_COUNT.load(Ordering::SeqCst) == 0 {
@@ -427,18 +526,29 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     }
 }
 
+/// # Safety
+/// Must be called by `regsvr32` or the Windows COM registration host.
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     let dir = dll_directory();
     let gui = gui_exe_path();
     let cli = dir.join("hzip.exe");
     let dll = dir.join("hyperzip_shell.dll");
-    match hyperzip_win::shell_reg::register_shell_integration(&gui, &cli, Some(&dll), false, &[], &[]) {
+    match hyperzip_win::shell_reg::register_shell_integration(
+        &gui,
+        &cli,
+        Some(&dll),
+        false,
+        &[],
+        &[],
+    ) {
         Ok(()) => S_OK,
         Err(_) => windows::Win32::Foundation::E_FAIL,
     }
 }
 
+/// # Safety
+/// Must be called by `regsvr32` or the Windows COM registration host.
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     match hyperzip_win::shell_reg::unregister_shell_integration() {

@@ -40,9 +40,7 @@ pub fn schedule_power_action(action: PowerAction, delay_secs: u32) -> WinResult<
             PowerAction::Restart => "/r",
             PowerAction::Hibernate => {
                 // `shutdown.exe /h` works for hibernate; `/t` is ignored.
-                let status = Command::new("shutdown.exe")
-                    .args(["/h", "/f"])
-                    .status()?;
+                let status = Command::new("shutdown.exe").args(["/h", "/f"]).status()?;
                 if !status.success() {
                     return Err(WinError::Api(format!(
                         "shutdown /h exited with {}",

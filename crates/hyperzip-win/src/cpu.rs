@@ -254,7 +254,11 @@ pub fn apply_current_thread_core_mode(mode: CoreMode, topo: &CpuTopology) -> boo
 }
 
 /// Recommended thread count for a given core mode and optional user override.
-pub fn effective_thread_count(requested: Option<usize>, mode: CoreMode, topo: &CpuTopology) -> usize {
+pub fn effective_thread_count(
+    requested: Option<usize>,
+    mode: CoreMode,
+    topo: &CpuTopology,
+) -> usize {
     if let Some(n) = requested {
         if n > 0 {
             return n;

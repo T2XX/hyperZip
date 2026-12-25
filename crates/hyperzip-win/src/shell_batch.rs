@@ -54,7 +54,13 @@ fn coalesce_with_timing(
 ) -> Option<Vec<PathBuf>> {
     let safe_key: String = action_key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
 
     let batch_dir = std::env::temp_dir().join("HyperZipShellBatch");
@@ -104,7 +110,11 @@ fn coalesce_with_timing(
         all
     };
 
-    let merged = dedup_paths(if collected.is_empty() { paths } else { collected });
+    let merged = dedup_paths(if collected.is_empty() {
+        paths
+    } else {
+        collected
+    });
     Some(merged)
 }
 

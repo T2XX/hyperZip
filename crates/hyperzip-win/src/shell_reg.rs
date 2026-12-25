@@ -6,9 +6,9 @@
 //! All context menu verbs invoke the standalone `HyperZip.exe` GUI binary directly
 //! (no black console window, no external `hzip.exe` required).
 
-use crate::WinResult;
 #[cfg(not(windows))]
 use crate::WinError;
+use crate::WinResult;
 use std::path::Path;
 
 /// COM CLSID for `hyperzip-shell.dll`'s Win11 `IExplorerCommand` root submenu.
@@ -60,9 +60,33 @@ pub struct BuiltinItemOverride {
 /// Tuple layout: `(verb_key, default_label, command_template_uses_%1, files_only)`.
 /// `command_template` should contain `%1` where the selected path is substituted.
 pub const BUILTIN_DEFS: &[(&str, &str, &str, bool)] = &[
-    ("01_smart_extract", "智能解压到此处", "--smart-extract", true),
+    (
+        "01_smart_extract",
+        "智能解压到此处",
+        "--smart-extract",
+        true,
+    ),
+    (
+        "02_extract_each",
+        "分别解压到同名文件夹",
+        "--extract-each",
+        true,
+    ),
     ("03_extract_to", "解压到指定文件夹...", "--extract-to", true),
     ("04_add_zip", "快速压缩为 .zip", "--add-zip", false),
+    (
+        "04b_add_each_zip",
+        "分别压缩为独立 .zip",
+        "--add-each-zip",
+        false,
+    ),
+    ("04c_convert_7z", "批量转换为 .7z", "--convert-to-7z", true),
+    (
+        "04d_convert_tar_zst",
+        "批量转换为 .tar.zst",
+        "--convert-to-tar-zst",
+        true,
+    ),
     ("05_add_7z", "极限压缩为 .7z", "--add-7z", false),
     ("06_add_custom", "添加到压缩包...", "--add-dialog", false),
     ("07_hash", "校验哈希", "--hash", true),
@@ -97,9 +121,8 @@ pub fn query_active_exe() -> Option<std::path::PathBuf> {
 
 /// Supported archive extensions for Windows Shell file association.
 pub const ASSOCIABLE_EXTENSIONS: &[&str] = &[
-    ".zip", ".7z", ".tar", ".tgz", ".gz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2",
-    ".rar", ".iso", ".cab", ".wim", ".dmg", ".deb", ".rpm", ".cpio", ".lzh", ".lz4", ".vhd",
-    ".vhdx",
+    ".zip", ".7z", ".tar", ".tgz", ".gz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2", ".rar",
+    ".iso", ".cab", ".wim", ".dmg", ".deb", ".rpm", ".cpio", ".lzh", ".lz4", ".vhd", ".vhdx",
 ];
 
 /// Register HyperZip Windows context menu (cascading submenu + optional Win11 COM InprocServer32)
@@ -128,7 +151,13 @@ pub fn register_shell_integration(
     }
     #[cfg(not(windows))]
     {
-        let _ = (gui_exe, shell_dll, associate_extensions, builtin_overrides, custom_items);
+        let _ = (
+            gui_exe,
+            shell_dll,
+            associate_extensions,
+            builtin_overrides,
+            custom_items,
+        );
         Err(WinError::Unsupported)
     }
 }
@@ -145,6 +174,136 @@ pub fn unregister_shell_integration() -> WinResult<()> {
     }
 }
 
+/// Aggregate state of "HyperZip is the default archive application".
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultAssocStats {
+    /// Supported extensions whose per-user default ProgID is `HyperZip.Archive`.
+    pub owned: usize,
+    /// Supported extensions shadowed by an explicit Windows "default app" choice.
+    pub overridden: usize,
+    /// Total number of supported extensions.
+    pub total: usize,
+}
+
+/// Query how many supported archive extensions currently open with HyperZip.
+///
+/// `overridden` counts extensions whose `FileExts\<ext>\UserChoice` points at another
+/// application — Windows then ignores the per-user ProgID we write, and the user has
+/// to confirm the change under Windows 设置 → 默认应用.
+pub fn default_assoc_stats() -> DefaultAssocStats {
+    #[cfg(windows)]
+    {
+        win_reg::default_assoc_stats()
+    }
+    #[cfg(not(windows))]
+    {
+        DefaultAssocStats {
+            owned: 0,
+            overridden: 0,
+            total: ASSOCIABLE_EXTENSIONS.len(),
+        }
+    }
+}
+
+/// Make HyperZip the default application for every supported archive extension.
+///
+/// Writes `HKCU\Software\Classes\<ext>` (default value = `HyperZip.Archive`) so plain
+/// double-click opens archives in HyperZip without UAC elevation.
+pub fn set_default_archive_app(gui_exe: &Path) -> WinResult<()> {
+    #[cfg(windows)]
+    {
+        win_reg::set_default_archive_app(gui_exe)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gui_exe;
+        Err(WinError::Unsupported)
+    }
+}
+
+/// Release the default associations HyperZip currently owns (other handlers untouched).
+pub fn clear_default_archive_app() -> WinResult<()> {
+    #[cfg(windows)]
+    {
+        win_reg::clear_default_archive_app()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(WinError::Unsupported)
+    }
+}
+
+/// Per-extension file-association state shown in the "文件关联" settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtAssocState {
+    /// ProgID registered for the extension under `HKCU\Software\Classes\<ext>`.
+    pub progid: Option<String>,
+    /// `FileExts\<ext>\UserChoice\ProgId` when the user picked a Windows default app,
+    /// which takes precedence over `progid`.
+    pub user_choice: Option<String>,
+}
+
+impl ExtAssocState {
+    /// Whether HyperZip registered itself (`HyperZip.Archive`) for this extension.
+    pub fn is_registered(&self) -> bool {
+        self.progid.as_deref() == Some("HyperZip.Archive")
+    }
+
+    /// Whether a Windows "default apps" choice currently blocks HyperZip.
+    pub fn is_blocked(&self) -> bool {
+        self.user_choice
+            .as_deref()
+            .is_some_and(|p| p != "HyperZip.Archive")
+    }
+
+    /// ProgID Windows actually uses when the file is double-clicked.
+    pub fn effective_progid(&self) -> Option<&str> {
+        match &self.user_choice {
+            Some(p) => Some(p.as_str()),
+            None => self.progid.as_deref(),
+        }
+    }
+}
+
+/// Read the association state of one archive extension (e.g. `".zip"`).
+pub fn extension_assoc_state(ext: &str) -> ExtAssocState {
+    #[cfg(windows)]
+    {
+        win_reg::extension_assoc_state(ext)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ext;
+        ExtAssocState::default()
+    }
+}
+
+/// Make HyperZip the default handler for a single extension.
+pub fn set_default_for_extension(ext: &str, gui_exe: &Path) -> WinResult<()> {
+    #[cfg(windows)]
+    {
+        win_reg::set_default_for_extension(ext, gui_exe)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ext, gui_exe);
+        Err(WinError::Unsupported)
+    }
+}
+
+/// Release the default handler of a single extension if HyperZip owns it.
+pub fn clear_default_for_extension(ext: &str) -> WinResult<()> {
+    #[cfg(windows)]
+    {
+        win_reg::clear_default_for_extension(ext)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ext;
+        Err(WinError::Unsupported)
+    }
+}
+
 #[cfg(windows)]
 mod win_reg {
     use super::{ASSOCIABLE_EXTENSIONS, HYPERZIP_APP_REG_KEY, HYPERZIP_SHELL_CLSID};
@@ -153,8 +312,9 @@ mod win_reg {
     use std::path::{Path, PathBuf};
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_REG_SZ,
     };
     use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
@@ -211,6 +371,176 @@ mod win_reg {
             let sub_w = to_wide(subkey);
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
         }
+    }
+
+    fn get_reg_sz(subkey: &str, name: Option<&str>) -> Option<String> {
+        unsafe {
+            let sub_w = to_wide(subkey);
+            let name_w = name.map(to_wide);
+            let name_ptr = match &name_w {
+                Some(v) => PCWSTR(v.as_ptr()),
+                None => PCWSTR::null(),
+            };
+            let mut size: u32 = 0;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                name_ptr,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            );
+            if status.is_err() || size < 2 {
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize / 2) + 1];
+            let status2 = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                name_ptr,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size),
+            );
+            if status2.is_err() {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..len]);
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
+
+    /// Delete a single value (or the key's default value) without touching siblings.
+    fn delete_reg_value(subkey: &str, name: Option<&str>) {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let sub_w = to_wide(subkey);
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return;
+            }
+            let name_w = name.map(to_wide);
+            let name_ptr = match &name_w {
+                Some(v) => PCWSTR(v.as_ptr()),
+                None => PCWSTR::null(),
+            };
+            let _ = RegDeleteValueW(hkey, name_ptr);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    /// Write the `HyperZip.Archive` ProgID (friendly name, icon, open command).
+    fn write_progid(gui_exe: &Path) -> WinResult<()> {
+        let gui = gui_exe.to_string_lossy();
+        let icon_val = format!("{gui},0");
+        let progid = "Software\\Classes\\HyperZip.Archive";
+        set_reg_sz(progid, None, "HyperZip Archive")?;
+        set_reg_sz(&format!("{progid}\\DefaultIcon"), None, &icon_val)?;
+        set_reg_sz(
+            &format!("{progid}\\shell\\open\\command"),
+            None,
+            &format!("\"{gui}\" \"%1\""),
+        )?;
+        Ok(())
+    }
+
+    fn notify_assoc_changed() {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+
+    /// Point one extension's per-user default at the HyperZip ProgID.
+    fn write_ext_default(ext: &str) -> WinResult<()> {
+        let key = format!("Software\\Classes\\{ext}");
+        set_reg_sz(&key, None, "HyperZip.Archive")?;
+        set_reg_sz(
+            &format!("{key}\\OpenWithProgids"),
+            Some("HyperZip.Archive"),
+            "",
+        )
+    }
+
+    pub fn set_default_archive_app(gui_exe: &Path) -> WinResult<()> {
+        let _ = set_active_exe(gui_exe);
+        write_progid(gui_exe)?;
+        for ext in ASSOCIABLE_EXTENSIONS {
+            write_ext_default(ext)?;
+        }
+        notify_assoc_changed();
+        Ok(())
+    }
+
+    pub fn set_default_for_extension(ext: &str, gui_exe: &Path) -> WinResult<()> {
+        let _ = set_active_exe(gui_exe);
+        write_progid(gui_exe)?;
+        write_ext_default(ext)?;
+        notify_assoc_changed();
+        Ok(())
+    }
+
+    pub fn clear_default_for_extension(ext: &str) -> WinResult<()> {
+        let key = format!("Software\\Classes\\{ext}");
+        if get_reg_sz(&key, None).as_deref() == Some("HyperZip.Archive") {
+            delete_reg_value(&key, None);
+        }
+        notify_assoc_changed();
+        Ok(())
+    }
+
+    pub fn clear_default_archive_app() -> WinResult<()> {
+        for ext in ASSOCIABLE_EXTENSIONS {
+            let key = format!("Software\\Classes\\{ext}");
+            if get_reg_sz(&key, None).as_deref() == Some("HyperZip.Archive") {
+                delete_reg_value(&key, None);
+            }
+        }
+        notify_assoc_changed();
+        Ok(())
+    }
+
+    pub fn extension_assoc_state(ext: &str) -> super::ExtAssocState {
+        super::ExtAssocState {
+            progid: get_reg_sz(&format!("Software\\Classes\\{ext}"), None),
+            user_choice: get_reg_sz(
+                &format!(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{ext}\\UserChoice"
+                ),
+                Some("ProgId"),
+            ),
+        }
+    }
+
+    pub fn default_assoc_stats() -> super::DefaultAssocStats {
+        let mut stats = super::DefaultAssocStats {
+            owned: 0,
+            overridden: 0,
+            total: ASSOCIABLE_EXTENSIONS.len(),
+        };
+        for ext in ASSOCIABLE_EXTENSIONS {
+            let state = extension_assoc_state(ext);
+            if state.is_registered() {
+                stats.owned += 1;
+            }
+            if state.is_blocked() {
+                stats.overridden += 1;
+            }
+        }
+        stats
     }
 
     fn add_sub_verb(
@@ -353,7 +683,8 @@ mod win_reg {
         set_reg_sz(base, Some("Icon"), &icon_val)?;
 
         let sub = format!("{base}\\shell");
-        let files_only = Some("System.ItemType:<>\"Directory\"");
+        let files_only_expr = "System.ItemType:<>\"Directory\"";
+        let files_only = Some(files_only_expr);
 
         // 2a. Built-in verbs, ordered by user override (or default 01..08 order).
         //     Each verb can be disabled, reordered, and/or nested under a second-level submenu.
@@ -413,7 +744,10 @@ mod win_reg {
             top_builtins.push((format!("{s:04}_{}", r.verb), r));
         }
         let mut top_customs: Vec<(String, &super::CustomMenuItem)> = Vec::new();
-        for it in enabled_custom.iter().filter(|it| it.submenu.trim().is_empty()) {
+        for it in enabled_custom
+            .iter()
+            .filter(|it| it.submenu.trim().is_empty())
+        {
             let s = take_slot(&mut slot);
             top_customs.push((format!("{s:04}_{}", it.verb), it));
         }
@@ -512,7 +846,7 @@ mod win_reg {
                 .copied()
                 .unwrap_or(false)
             {
-                set_reg_sz(&group_key, Some("AppliesTo"), files_only.unwrap())?;
+                set_reg_sz(&group_key, Some("AppliesTo"), files_only_expr)?;
             }
 
             let group_shell = format!("{group_key}\\shell");
@@ -557,21 +891,7 @@ mod win_reg {
         }
 
         // 3. ProgID & optional file associations
-        set_reg_sz(
-            "Software\\Classes\\HyperZip.Archive",
-            None,
-            "HyperZip Archive",
-        )?;
-        set_reg_sz(
-            "Software\\Classes\\HyperZip.Archive\\DefaultIcon",
-            None,
-            &icon_val,
-        )?;
-        set_reg_sz(
-            "Software\\Classes\\HyperZip.Archive\\shell\\open\\command",
-            None,
-            &format!("\"{gui}\" \"%1\""),
-        )?;
+        write_progid(gui_exe)?;
 
         if associate_extensions {
             for ext in ASSOCIABLE_EXTENSIONS {
@@ -587,9 +907,10 @@ mod win_reg {
     }
 
     pub fn unregister() -> WinResult<()> {
-        delete_tree(&format!(
-            "Software\\Classes\\CLSID\\{HYPERZIP_SHELL_CLSID}"
-        ));
+        // Release default associations first so no extension is left pointing at the
+        // ProgID we are about to delete.
+        let _ = clear_default_archive_app();
+        delete_tree(&format!("Software\\Classes\\CLSID\\{HYPERZIP_SHELL_CLSID}"));
         delete_tree("Software\\Classes\\*\\shell\\HyperZip");
         delete_tree("Software\\Classes\\Directory\\shell\\HyperZip");
         delete_tree("Software\\Classes\\AllFilesystemObjects\\shell\\HyperZip");

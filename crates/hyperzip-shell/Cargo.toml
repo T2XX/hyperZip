@@ -3,7 +3,7 @@ name = "hyperzip-shell"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Windows 11 IExplorerCommand shell extension DLL for HyperZip"
 
 [lib]

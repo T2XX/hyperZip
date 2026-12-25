@@ -119,10 +119,7 @@ pub fn verify_windows_hello(reason: &str) -> WinResult<HelloStatus> {
             let prompt_fn: CredUIPromptFn = std::mem::transmute(prompt_ptr);
 
             let caption: Vec<u16> = "HyperZip Windows Hello\0".encode_utf16().collect();
-            let message: Vec<u16> = reason
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let message: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
 
             let ui_info = CredUiInfoW {
                 cb_size: std::mem::size_of::<CredUiInfoW>() as u32,
@@ -155,9 +152,7 @@ pub fn verify_windows_hello(reason: &str) -> WinResult<HelloStatus> {
                     std::ptr::write_bytes(out_buf as *mut u8, 0, out_buf_size as usize);
                 }
                 if let Some(om) = ole_mod {
-                    if let Some(free_ptr) =
-                        GetProcAddress(om, windows::core::s!("CoTaskMemFree"))
-                    {
+                    if let Some(free_ptr) = GetProcAddress(om, windows::core::s!("CoTaskMemFree")) {
                         let free_fn: CoTaskMemFreeFn = std::mem::transmute(free_ptr);
                         free_fn(out_buf);
                     }
