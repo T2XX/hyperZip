@@ -122,6 +122,7 @@ cargo build --release --workspace
 | [**安全与隐私**](./docs/zh-cn/user-guide/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello |
 | [**支持格式与智能策略**](./docs/zh-cn/user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Store/Extract、编码识别、分卷直读、容错恢复与路线图 |
 | [**`hzip` 命令行参考手册**](./docs/zh-cn/user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
+| [**性能对比实测**](./docs/zh-cn/user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Windows bsdtar、PowerShell 的实测对比 |
 | [**主题系统与外观指南**](./docs/zh-cn/user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、外观微调与强调色派生 |
 
 ### 开发者指南

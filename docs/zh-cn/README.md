@@ -11,6 +11,7 @@
 | [**支持格式与智能策略**](./user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Engine 策略、编码识别、分卷、容错恢复与后续计划 |
 | [**安全与隐私**](./user-guide/security-privacy.md) | 所有用户 / 安全敏感场景 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello 密码本与强密码生成 |
 | [**`hzip` 命令行参考手册**](./user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
+| [**性能对比实测**](./user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Windows bsdtar、PowerShell 在 `.zip`/`.7z`/`.tar.zst`/`.tar.gz` 上的实测对比 |
 | [**主题系统与外观指南**](./user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、背景染色与外观微调 |
 
 ## 开发者指南

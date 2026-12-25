@@ -122,6 +122,7 @@ Toolchain requirements, packaging steps, and the release pipeline are documented
 | [**Security & Privacy**](./docs/en-us/user-guide/security-privacy.md) | All users | MotW, RTLO/double-extension blocking, Defender/AMSI, privacy packing, Windows Hello |
 | [**Supported Formats & Smart Engine**](./docs/en-us/user-guide/formats.md) | All users | 30 formats, Smart Store/Extract, encoding detection, split volumes, recovery, roadmap |
 | [**`hzip` CLI Reference**](./docs/en-us/user-guide/cli-guide.md) | CLI users / Ops | All `hzip.exe` subcommands, flags, hashing, recovery, vault, scripting |
+| [**Benchmark Comparisons**](./docs/en-us/user-guide/benchmarks.md) | All users | Measured comparisons vs 7-Zip 26.00, Windows bsdtar, and PowerShell |
 | [**Themes & Appearance**](./docs/en-us/user-guide/themes.md) | Users | 9 preset accent seeds, Windows native materials, tuning sliders, accent color derivation |
 
 ### Developer guide
