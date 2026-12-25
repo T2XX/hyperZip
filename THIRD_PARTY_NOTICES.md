@@ -63,6 +63,13 @@ It does **not** implement or support creating `.rar` archives.
 
 ---
 
+## LZMA SDK 26.00 (`hyperzip-lzma2-sys`)
+
+HyperZip includes a minimal C subset of Igor Pavlov's **LZMA SDK 26.00** (`crates/hyperzip-lzma2-sys/c/`) for native multithreaded LZMA2 compression (`Lzma2Enc` / `LzFindMt` / `MtCoder`) and decompression (`Lzma2Dec`) inside `.7z` archives.
+The LZMA SDK is released into the **Public Domain**.
+
+---
+
 ## LZMS Decompression (`.wim` / `.esd`)
 
 LZMS decompression on Windows is handled by the operating system's built-in Compression API (`cabinet.dll`, `COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW`).

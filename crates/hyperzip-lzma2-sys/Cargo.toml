@@ -1,0 +1,10 @@
+[package]
+name = "hyperzip-lzma2-sys"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+description = "Thin Safe Rust wrapper around the official Public Domain LZMA SDK 26.00 LZMA2 encoder/decoder"
+
+[build-dependencies]
+cc = "1"

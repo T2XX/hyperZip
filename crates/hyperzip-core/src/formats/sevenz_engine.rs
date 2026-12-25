@@ -19,7 +19,7 @@ use sevenz_rust2::encoder_options::{
 };
 use sevenz_rust2::{
     ArchiveEntry as SzEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Password,
+    Password, SourceReader,
 };
 use std::collections::HashSet;
 use std::fs::File;
@@ -128,7 +128,12 @@ fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
         })
         .clamp(1, 64) as u32;
 
-    let chunk_bytes = (opts.block_size_mb.unwrap_or(16) as u64) * 1024 * 1024;
+    let chunk_bytes = (opts.block_size_mb.unwrap_or(match opts.preset {
+        CompressionPreset::Ultra => 64,
+        _ => 16,
+    }) as u64)
+        * 1024
+        * 1024;
 
     let codec_cfg = match opts.codec {
         CodecChoice::Store => EncoderConfiguration::new(EncoderMethod::COPY),
@@ -171,21 +176,20 @@ fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
                 CompressionPreset::Ultra => opts.level.unwrap_or(9).clamp(0, 9) as u32,
                 CompressionPreset::Custom => opts.level.unwrap_or(6).clamp(0, 9) as u32,
             };
-            if opts.preset == CompressionPreset::Fast && opts.codec == CodecChoice::Auto {
-                EncoderConfiguration::new(EncoderMethod::ZSTD)
-                    .with_options(EncoderOptions::Zstd(ZstandardOptions::from_level(3)))
-            } else {
-                let mut lz2 = Lzma2Options::from_level_mt(lv, threads, chunk_bytes);
-                if let Some(dict_mb) = opts.dict_size_mb {
-                    lz2.set_dictionary_size(
-                        dict_mb
-                            .saturating_mul(1024 * 1024)
-                            .clamp(65536, 256 * 1024 * 1024),
-                    );
-                }
-                EncoderConfiguration::new(EncoderMethod::LZMA2)
-                    .with_options(EncoderOptions::Lzma2(lz2))
+            let mut lz2 = Lzma2Options::from_level_mt(lv, threads, chunk_bytes);
+            if let Some(dict_mb) = opts.dict_size_mb {
+                lz2.set_dictionary_size(
+                    dict_mb
+                        .saturating_mul(1024 * 1024)
+                        .clamp(65536, 256 * 1024 * 1024),
+                );
+            } else if lv <= 1 {
+                // Match 7-Zip -mx1 dictionary size (64 KiB) for fast throughput and header parity.
+                lz2.set_dictionary_size(64 * 1024);
+            } else if lv == 2 {
+                lz2.set_dictionary_size(256 * 1024);
             }
+            EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(EncoderOptions::Lzma2(lz2))
         }
     };
 
@@ -236,71 +240,228 @@ pub fn create_7z(
     let total_bytes: u64 = ordered.iter().map(|f| f.size).sum();
     let mut processed_bytes = 0u64;
 
-    for (idx, item) in ordered.iter().enumerate() {
-        cancel.check()?;
-        let arc_name = item.archive_path.replace('\\', "/");
+    if opts.solid_type_cluster && opts.codec != CodecChoice::Store {
+        // Solid compression via `push_archive_entries`: pack directories/empty files first,
+        // then stream non-empty files lazily into solid blocks (capped at 256 MiB per block)
+        // so cross-file redundancy is eliminated without opening thousands of handles at once.
+        const SOLID_BLOCK_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-        if item.is_dir {
-            let mut entry = SzEntry::new_directory(&arc_name);
-            if opts.privacy_mode {
-                entry.has_last_modified_date = false;
-                entry.has_creation_date = false;
-                entry.has_access_date = false;
-                entry.has_windows_attributes = false;
-            }
-            writer
-                .push_archive_entry::<&[u8]>(entry, None)
-                .map_err(|e| HyperError::Codec(format!("7z add dir failed: {e}")))?;
-        } else {
-            let mut entry = if opts.privacy_mode {
-                SzEntry::new_file(&arc_name)
-            } else {
-                SzEntry::from_path(&item.disk_path, arc_name.clone())
-            };
-            if opts.privacy_mode {
-                entry.has_last_modified_date = false;
-                entry.has_creation_date = false;
-                entry.has_access_date = false;
-                entry.has_windows_attributes = false;
-            }
-            let file = File::open(&item.disk_path)?;
-            // Throttled streaming progress: a single huge file would otherwise
-            // emit its progress event only after the whole entry is compressed.
-            let reader = crate::progress::ProgressReader::new(
-                file,
-                progress,
-                "compress-7z",
-                &arc_name,
-                idx + 1,
-                total_entries,
-                processed_bytes,
-                total_bytes,
-                start,
-            );
-            writer
-                .push_archive_entry(entry, Some(reader))
-                .map_err(|e| HyperError::Codec(format!("7z add file failed: {e}")))?;
-            processed_bytes += item.size;
+        struct LazySolidReader {
+            path: std::path::PathBuf,
+            file: Option<File>,
+            done: bool,
+            cancel: CancelToken,
         }
 
-        if let Some(cb) = progress {
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            cb(ProgressEvent {
-                stage: "compress-7z".to_string(),
-                current_item: arc_name,
-                processed_entries: idx + 1,
-                total_entries,
-                processed_bytes,
-                total_bytes,
-                speed_bytes_per_sec: (processed_bytes as f64) / elapsed,
-                percent: if total_bytes > 0 {
-                    (processed_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+        impl Read for LazySolidReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.done {
+                    return Ok(0);
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ));
+                }
+                if self.file.is_none() {
+                    self.file = Some(File::open(&self.path)?);
+                }
+                let n = self.file.as_mut().unwrap().read(buf)?;
+                if n == 0 {
+                    self.file = None;
+                    self.done = true;
+                }
+                Ok(n)
+            }
+        }
+
+        let mut block_entries: Vec<SzEntry> = Vec::new();
+        let mut block_readers: Vec<SourceReader<LazySolidReader>> = Vec::new();
+        let mut block_bytes = 0u64;
+        let mut entries_done = 0usize;
+
+        let flush_block = |writer: &mut ArchiveWriter<File>,
+                           block_entries: &mut Vec<SzEntry>,
+                           block_readers: &mut Vec<SourceReader<LazySolidReader>>,
+                           block_bytes: &mut u64,
+                           processed_bytes: &mut u64,
+                           entries_done: &mut usize|
+         -> HyperResult<()> {
+            if block_entries.is_empty() {
+                return Ok(());
+            }
+            cancel.check()?;
+            let count = block_entries.len();
+            let bytes = *block_bytes;
+            let entries = std::mem::take(block_entries);
+            let readers = std::mem::take(block_readers);
+            *block_bytes = 0;
+
+            writer.push_archive_entries(entries, readers).map_err(|e| {
+                if cancel.is_cancelled() {
+                    HyperError::Cancelled
                 } else {
-                    ((idx + 1) as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
-                },
-                current_volume: 0,
-                total_volumes: 0,
-            });
+                    HyperError::Codec(format!("7z solid block failed: {e}"))
+                }
+            })?;
+
+            *processed_bytes = processed_bytes.saturating_add(bytes);
+            *entries_done += count;
+            if let Some(cb) = progress {
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                cb(ProgressEvent {
+                    stage: "compress-7z".to_string(),
+                    current_item: format!("solid block ({count} files)"),
+                    processed_entries: *entries_done,
+                    total_entries,
+                    processed_bytes: *processed_bytes,
+                    total_bytes,
+                    speed_bytes_per_sec: (*processed_bytes as f64) / elapsed,
+                    percent: if total_bytes > 0 {
+                        (*processed_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                    } else {
+                        (*entries_done as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
+                    },
+                    current_volume: 0,
+                    total_volumes: 0,
+                });
+            }
+            Ok(())
+        };
+
+        for item in &ordered {
+            cancel.check()?;
+            let arc_name = item.archive_path.replace('\\', "/");
+
+            if item.is_dir || item.size == 0 {
+                let mut entry = if item.is_dir {
+                    SzEntry::new_directory(&arc_name)
+                } else if opts.privacy_mode {
+                    SzEntry::new_file(&arc_name)
+                } else {
+                    SzEntry::from_path(&item.disk_path, arc_name.clone())
+                };
+                if opts.privacy_mode {
+                    entry.has_last_modified_date = false;
+                    entry.has_creation_date = false;
+                    entry.has_access_date = false;
+                    entry.has_windows_attributes = false;
+                }
+                writer
+                    .push_archive_entry::<&[u8]>(entry, None)
+                    .map_err(|e| HyperError::Codec(format!("7z add entry failed: {e}")))?;
+                entries_done += 1;
+            } else {
+                if !block_entries.is_empty()
+                    && block_bytes.saturating_add(item.size) > SOLID_BLOCK_MAX_BYTES
+                {
+                    flush_block(
+                        &mut writer,
+                        &mut block_entries,
+                        &mut block_readers,
+                        &mut block_bytes,
+                        &mut processed_bytes,
+                        &mut entries_done,
+                    )?;
+                }
+                let mut entry = if opts.privacy_mode {
+                    SzEntry::new_file(&arc_name)
+                } else {
+                    SzEntry::from_path(&item.disk_path, arc_name.clone())
+                };
+                if opts.privacy_mode {
+                    entry.has_last_modified_date = false;
+                    entry.has_creation_date = false;
+                    entry.has_access_date = false;
+                    entry.has_windows_attributes = false;
+                }
+                block_entries.push(entry);
+                block_readers.push(SourceReader::new(LazySolidReader {
+                    path: item.disk_path.clone(),
+                    file: None,
+                    done: false,
+                    cancel: cancel.clone(),
+                }));
+                block_bytes = block_bytes.saturating_add(item.size);
+            }
+        }
+
+        flush_block(
+            &mut writer,
+            &mut block_entries,
+            &mut block_readers,
+            &mut block_bytes,
+            &mut processed_bytes,
+            &mut entries_done,
+        )?;
+    } else {
+        for (idx, item) in ordered.iter().enumerate() {
+            cancel.check()?;
+            let arc_name = item.archive_path.replace('\\', "/");
+
+            if item.is_dir {
+                let mut entry = SzEntry::new_directory(&arc_name);
+                if opts.privacy_mode {
+                    entry.has_last_modified_date = false;
+                    entry.has_creation_date = false;
+                    entry.has_access_date = false;
+                    entry.has_windows_attributes = false;
+                }
+                writer
+                    .push_archive_entry::<&[u8]>(entry, None)
+                    .map_err(|e| HyperError::Codec(format!("7z add dir failed: {e}")))?;
+            } else {
+                let mut entry = if opts.privacy_mode {
+                    SzEntry::new_file(&arc_name)
+                } else {
+                    SzEntry::from_path(&item.disk_path, arc_name.clone())
+                };
+                if opts.privacy_mode {
+                    entry.has_last_modified_date = false;
+                    entry.has_creation_date = false;
+                    entry.has_access_date = false;
+                    entry.has_windows_attributes = false;
+                }
+                let file = File::open(&item.disk_path)?;
+                // Throttled streaming progress: a single huge file would otherwise
+                // emit its progress event only after the whole entry is compressed.
+                let reader = crate::progress::ProgressReader::new(
+                    file,
+                    progress,
+                    "compress-7z",
+                    &arc_name,
+                    idx + 1,
+                    total_entries,
+                    processed_bytes,
+                    total_bytes,
+                    start,
+                );
+                writer
+                    .push_archive_entry(entry, Some(reader))
+                    .map_err(|e| HyperError::Codec(format!("7z add file failed: {e}")))?;
+                processed_bytes += item.size;
+            }
+
+            if let Some(cb) = progress {
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                cb(ProgressEvent {
+                    stage: "compress-7z".to_string(),
+                    current_item: arc_name,
+                    processed_entries: idx + 1,
+                    total_entries,
+                    processed_bytes,
+                    total_bytes,
+                    speed_bytes_per_sec: (processed_bytes as f64) / elapsed,
+                    percent: if total_bytes > 0 {
+                        (processed_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                    } else {
+                        ((idx + 1) as f32 / total_entries.max(1) as f32 * 100.0).min(100.0)
+                    },
+                    current_volume: 0,
+                    total_volumes: 0,
+                });
+            }
         }
     }
 
