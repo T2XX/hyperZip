@@ -321,16 +321,10 @@ fn build_cases(
     cases
 }
 
-fn codec_for_case(format: ArchiveFormat, preset: CompressionPreset) -> &'static str {
+fn codec_for_case(format: ArchiveFormat, _preset: CompressionPreset) -> &'static str {
     match format {
-        ArchiveFormat::Zip => match preset {
-            CompressionPreset::Fast | CompressionPreset::Ultra => "zstd",
-            _ => "deflate",
-        },
-        ArchiveFormat::SevenZ => match preset {
-            CompressionPreset::Fast => "zstd",
-            _ => "lzma2",
-        },
+        ArchiveFormat::Zip => "deflate",
+        ArchiveFormat::SevenZ => "lzma2",
         ArchiveFormat::Tar => "store",
         ArchiveFormat::TarGz => "gzip",
         ArchiveFormat::TarZst => "zstd",

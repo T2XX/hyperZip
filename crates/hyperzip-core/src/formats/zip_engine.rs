@@ -85,16 +85,16 @@ fn resolve_zip_method(
         CodecChoice::Auto | CodecChoice::Lzma2 | CodecChoice::Lzma | CodecChoice::Ppmd => {
             match opts.preset {
                 CompressionPreset::Fast => (
-                    CompressionMethod::Zstd,
-                    Some(opts.level.unwrap_or(3) as i64),
+                    CompressionMethod::Deflated,
+                    Some(opts.level.unwrap_or(1) as i64),
                 ),
                 CompressionPreset::Balanced => (
                     CompressionMethod::Deflated,
                     Some(opts.level.unwrap_or(6) as i64),
                 ),
                 CompressionPreset::Ultra => (
-                    CompressionMethod::Zstd,
-                    Some(opts.level.unwrap_or(15) as i64),
+                    CompressionMethod::Deflated,
+                    Some(opts.level.unwrap_or(9) as i64),
                 ),
                 CompressionPreset::Custom => (
                     CompressionMethod::Deflated,
