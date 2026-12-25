@@ -15,7 +15,7 @@ exclude = [
 version = "2.0.0"
 edition = "2021"
 authors = ["HyperZip Contributors"]
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 description = "HyperZip - High-performance native multi-format archiver for Windows built in Rust"
 
 [workspace.dependencies]
@@ -34,6 +34,9 @@ bzip2 = "0.5"
 lz4_flex = "0.11"
 brotli = "7.0"
 cab = "0.6"
+lzxd = "0.2"
+nsis-parser = { package = "nsis", version = "0.6.4" }
+inno = { version = "0.7.6", features = ["extract"] }
 cfb = "0.10"
 ar = "0.9"
 delharc = "0.8"
@@ -46,6 +49,8 @@ memmap2 = "0.9"
 blake3 = { version = "1.8", features = ["rayon", "mmap"] }
 sha2 = "0.10"
 crc32fast = "1.4"
+sm3 = "0.5"
+sm2 = "0.14"
 chardetng = "0.1"
 encoding_rs = "0.8"
 

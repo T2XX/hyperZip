@@ -1,0 +1,32 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Weekly Monday 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Max fuzz duration per target (seconds)"
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-parsers:
+    name: Fuzz Archive Parsers (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run fuzz_parsers
+        run: |
+          $secs = "${{ github.event.inputs.seconds }}"
+          if (-not $secs) { $secs = "60" }
+          cargo fuzz run fuzz_parsers -- -max_total_time=$secs

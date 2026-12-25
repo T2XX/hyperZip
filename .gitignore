@@ -18,8 +18,8 @@
 
 # Portable runtime flag & local config/vault
 portable.flag
-hyperzip.toml
-vault.dpapi
+hyperzip.json
+vault.dpapi.json
 
 # OS & IDE files
 .DS_Store
