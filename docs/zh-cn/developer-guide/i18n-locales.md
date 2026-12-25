@@ -6,20 +6,20 @@
 
 ## 1. 内置语言与源文件
 
-全部界面文案位于 `crates/hyperzip-gui/src/ui/i18n.rs`：
+界面文案按语言拆分在 `crates/hyperzip-gui/src/ui/i18n.rs` 与 `ui/i18n/` 目录：
 
 - `Language`：支持的语言代码（`zh-cn`、`en-us`、`ja-jp`），定义在 `hyperzip_core::config`
-- `Msg`：每条可翻译文案对应一个枚举变体
-- `tr(lang, msg)`：分发到 `tr_zh_cn` / `tr_en_us` / `tr_ja_jp` 三个匹配分支
+- `Msg`：`i18n.rs` 中每条可翻译文案对应的枚举变体
+- `tr(lang, msg)`：在 `i18n.rs` 中分发到 `i18n/zh_cn.rs`、`i18n/en_us.rs`、`i18n/ja_jp.rs` 各自的 `tr()` 匹配分支
 
 ---
 
 ## 2. 修改或新增翻译
 
-1. 为每条新增文案添加一个 `Msg` 枚举变体。
-2. 在 `tr_zh_cn` / `tr_en_us` / `tr_ja_jp` 三个匹配分支中同步补齐，不允许某个语言缺值。
+1. 在 `i18n.rs` 中为每条新增文案添加一个 `Msg` 枚举变体。
+2. 在 `i18n/zh_cn.rs`、`i18n/en_us.rs`、`i18n/ja_jp.rs` 的 `tr()` 匹配分支中同步补齐，不允许某个语言缺值。
 3. 原样保留占位符与格式标记（见第 4 节）。
-4. 如需新增内置界面语言：扩展 `hyperzip_core::config` 中的 `Language` 枚举、为该语言补齐全部 `Msg` 分支，并在 `ui/dialogs.rs` 的界面语言选择器中加入该选项。
+4. 如需新增内置界面语言：扩展 `hyperzip_core::config` 中的 `Language` 枚举、新建词典模块并在 `i18n.rs` 的 `tr()` 中分发，同时在 `ui/dialogs/settings/general.rs` 的界面语言选择器中加入该选项。
 
 ---
 

@@ -56,6 +56,8 @@ hzip a out.zip ./extra -u --codec auto
 | `--privacy` | 隐私/纯净模式：剥离时间戳、ACL/所有者元数据并过滤 `.DS_Store`、`Thumbs.db`、`desktop.ini` 等残留文件 |
 | `--delete-sources` | 压缩成功后删除源文件/目录 |
 | `-x` / `--exclude <PATTERN>` | 排除匹配的文件/目录（支持逗号分隔或重复传入，如 `-x target/,node_modules/,.git/,*.tmp`） |
+| `--gitignore` | 自动加载输入目录下的 `.gitignore` 忽略规则 |
+| `--template <NAME>` | 应用保存在 `hyperzip.json` 中的压缩模板 |
 | `--no-zip-parallel` | 关闭大型 Zstd ZIP 条目的分块并行压缩（改为单帧写入，兼容第三方 ZIP+Zstd 读取器，速度较慢） |
 | `--json` | 输出 NDJSON 结构化进度事件，便于外部脚本或程序解析 |
 
@@ -130,6 +132,36 @@ hzip a out.zip ./extra -u
 
 # 从可写归档中删除指定条目（修改加密 .7z 需提供密码）
 hzip d out.zip "docs/old.pdf" "build/tmp.txt" -p "MyPassword"
+
+# 重命名可写归档内条目（别名 rename / mv）
+hzip rn out.zip "docs/old.pdf" "docs/new.pdf" -p "MyPassword"
+
+# 查看、原地修改或清空 ZIP 归档注释（O(1)，无需重建归档）
+hzip comment out.zip
+hzip comment out.zip "release v2.0.0"
+hzip comment out.zip --clear
+```
+
+### 批量操作（`batch-compress` / `batch-extract` / `batch-convert`）
+
+```powershell
+# 每个输入各自打包为独立归档（别名 bc）
+hzip batch-compress ./dir1 ./dir2 --to 7z -o ./out --preset balanced --gitignore
+
+# 并发把多个归档解压到各自同名子目录（别名 bx；--jobs 默认自动 1..4）
+hzip batch-extract *.zip -o ./extracted --conflict rename --jobs 4
+
+# 批量转封装为另一可写格式（别名 bconv；--keep-password 与 --out-password 互斥）
+hzip batch-convert *.rar --to tar.zst -o ./converted --encoding auto --jobs 2
+```
+
+### 压缩配置模板（`hzip template`）
+
+```powershell
+# 查看、保存、删除 hyperzip.json 中共享的压缩模板
+hzip template list
+hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/
+hzip template remove release
 ```
 
 ---
@@ -236,6 +268,23 @@ hzip hash --verify checksums.blake3
 
 ---
 
+## 5.5 国密 SM2 + SM3 签名与验签（`hzip sm2`）
+
+基于 GM/T 0003-2012 的 SM2 签名与验签，生成 `.sm2` 签名信封：
+
+```powershell
+# 生成 SM2 密钥对（可选 --dist-id，默认 1234567812345678）
+hzip sm2 keygen
+
+# 使用私钥文件签发签名（推荐 --key-file、--secret-key-stdin 或环境变量 HYPERZIP_SM2_SECRET_KEY）
+hzip sm2 sign release.zip --key-file ./sm2.key -o release.zip.sm2
+
+# 验证签名（可选 --public-key 强制校验签名者公钥）
+hzip sm2 verify release.zip --sig release.zip.sm2 --public-key <SEC1_HEX>
+```
+
+---
+
 ## 6. PAR2 恢复集（`hzip par2`）
 
 标准 PAR2 2.0 恢复集（切片级 Reed-Solomon），适合长期归档与网盘传输后的损坏修复：
@@ -301,12 +350,47 @@ hzip pw check "MyStr0ng!Pass#2026"
 
 ---
 
-## 9. 内置性能基准测试（`hzip bench`）
+## 9. 基准测试与格式对比报告（`hzip bench`）
+
+`hzip bench` 会运行两部分测试：
+1. **格式 / 压缩级别对比矩阵**：对同一测试语料逐个组合执行压缩与解压（可跳过解压），统计归档大小、压缩率（归档大小/原始大小）、节省比例、压缩耗时与吞吐（MB/s）、解压耗时与吞吐（MB/s），并给出最小体积、最快压缩与最快解压结论。
+2. **引擎基线压测**：保留原有的 ZIP Fast 压缩、多线程 vs 单线程解压加速比、流式 `tar.zst` 以及 32 MB 哈希吞吐指标。
+
+默认语料为 4,000 个合成 4 KiB 文件（文本 token + 25% 随机字节混合，避免极端 Zip Bomb 比例）；默认对比 `zip,7z,tar.zst,tar.gz` × `fast,balanced,ultra`。
 
 ```powershell
-# 运行 4,000 个小文件并发压缩压测与哈希吞吐测试
-hzip bench --small-files 4000
+# 默认运行格式 × 预设档位（fast / balanced / ultra）对比
+hzip bench
+
+# 自定义对比格式与预设档位
+hzip bench --formats zip,7z,tar.zst,tar.xz,tar.gz --presets fast,balanced,ultra
+
+# 指定数值压缩级别（与 --presets 互斥；各级编码器超界时自动夹取有效范围）
+# 如 ZIP deflate 夹取 0..9、7z 0..9、tar.zst 1..22、tar.br 0..11
+hzip bench --formats zip,7z,tar.zst --levels 1,5,9,15
+
+# 使用自己的目录或单文件作为压测语料，跑 3 轮取平均值并跳过解压测速
+hzip bench --input ./src --formats zip,7z,tar.zst --presets fast,balanced --rounds 3 --skip-extract
+
+# 同时导出 Markdown、CSV、自包含 HTML 与 JSON 报告（--report 可重复）
+hzip bench --small-files 2000 --report bench.md --report bench.csv --report bench.html --report bench.json
+
+# 结构化 JSON 输出（保留原有基线字段，并新增 comparison 与 reports 字段）
+hzip --json bench --formats zip,7z --presets fast,balanced
 ```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--small-files <N>` | 合成语料的小文件数量（每个约 4 KiB，默认 `4000`） |
+| `--formats <LIST>` | 逗号分隔的待对比格式（默认 `zip,7z,tar.zst,tar.gz`）。支持 `zip`、`7z`、`tar`、`tar.gz`、`tar.zst`、`tar.xz`、`tar.bz2`、`tar.br`、`tar.lz4` 及别名（如 `tgz`、`tzst`）；`.gz`/`.zst` 等单文件流格式仅在配合 `--input <单文件>` 时可测 |
+| `--presets <LIST>` | 逗号分隔预设档位：`fast,balanced,ultra`（默认三者全跑）；与 `--levels` 互斥 |
+| `--levels <LIST>` | 逗号分隔显式压缩级别（例如 `1,5,9`），按编码器范围夹取；与 `--presets` 互斥 |
+| `--input <PATH>` | 使用指定文件或目录替代内置合成语料 |
+| `--rounds <N>` | 每个组合的重复轮数，报告取平均值（默认 `1`） |
+| `--skip-extract` | 只测压缩率与压缩速度，跳过解压测速 |
+| `--report <PATH>` / `--output <PATH>` | 导出报告文件，按扩展名识别 `.md`（Markdown 表格）、`.csv`、`.html`（内联样式与对比图卡片的独立网页）、`.json`；可重复传入同时导出多种格式 |
+
+> `--json` 模式输出单个 JSON 对象：原有 `zip_compress_ms`、`parallel_speedup_x`、`tar_zst_stream_ms`、`blake3_32mb_mb_per_sec` 等字段保持不变；`comparison.rows` 中每项包含 `format`、`codec`、`preset`、`level`、`archive_bytes`、`ratio_percent`、`savings_percent`、`compress_ms`、`compress_mb_s`、`extract_ms`（跳过时为 `null`）、`extract_mb_s` 等字段。单流格式（如 `.zst`）只压缩单文件，因此多文件语料请使用 `.tar.zst`。
 
 ---
 
@@ -342,6 +426,7 @@ hzip shell unregister
 | `t` / `hash --verify` / `repair` / `diff` / `pw check` | 对应报告对象的 JSON |
 | `split` / `join` | `{"volumes":[...]}` / `{"output":"...","bytes":N}` |
 | `info` | 本机诊断信息 + 全部格式能力 JSON |
+| `bench` | 引擎基线指标 + `comparison` 格式/级别对比矩阵 + `reports` 已导出报告路径 |
 | `vault list` / `pw gen` | 标签列表 / `{"password":"...","strength":{...}}`（`pw gen` 会输出明文密码） |
 
 > 未启用 `--json` 时，进度行写入 stderr，人类可读结果写入 stdout。

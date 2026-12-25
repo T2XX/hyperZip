@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/Language-Rust%202021-DEA584?style=flat-square&logo=rust" alt="Language" />
   <img src="https://img.shields.io/badge/Formats-30%20Supported-2EA44F?style=flat-square" alt="Formats" />
-  <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License" />
+  <img src="https://img.shields.io/badge/License-MITNC--1.1-orange?style=flat-square" alt="License" />
 </p>
 
 <p>
@@ -26,7 +26,7 @@
 
 ## 项目简介
 
-**HyperZip** 是一款使用纯 Rust 编写的 Windows 压缩与归档管理工具。桌面端、`hzip` 命令行与 Win11 右键扩展共用 `hyperzip-core`、`hyperzip-win`、`hyperzip.json` 配置与 DPAPI 加密密码本（`vault.dpapi.json`）。
+**HyperZip** 是一款使用 Rust 编写的 Windows 压缩与归档管理工具（`.rar` 只读解压通过 `libunrar` 提供）。桌面端、`hzip` 命令行与 Win11 右键扩展共用 `hyperzip-core`、`hyperzip-win`、`hyperzip.json` 配置与 DPAPI 加密密码本（`vault.dpapi.json`）。
 
 | 组件 | 产物 | 说明 |
 | :--- | :--- | :--- |
@@ -47,40 +47,28 @@
 
 ---
 
-## 快速开始
+## 安装
 
 ### 环境要求
 
-- Windows 10 (21H2+) 或 Windows 11 (`x86_64`)
-- Rust 工具链（`rustup` + `stable-x86_64-pc-windows-msvc`）
-- Visual Studio C++ 生成工具 & Windows SDK（含 `rc.exe` 用于嵌入图标与清单资源）
+- Windows 10 (21H2+) 或 Windows 11，`x86_64`
+- 无需运行时、WebView2 或安装程序 —— 便携包就是一个 zip
 
-### 构建与运行
+### 便携包
 
-```powershell
-# 运行全工作区单元测试与集成测试
-cargo test --workspace
+1. 从 [最新 Release](https://github.com/ns2250225/hyperZip/releases) 下载 `HyperZip-win-x64.zip`。
+2. 解压到任意目录（例如 `D:\Tools\HyperZip`）。
+3. 双击 `HyperZip.exe` 启动桌面端，或在终端中调用 `hzip.exe`。
 
-# 启动桌面端（egui 原生 GPU 界面）
-cargo run -p hyperzip-gui --bin hyperzip
+解压后目录包含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll` 与 `portable.flag`。
 
-# 运行命令行工具 hzip
-cargo run -p hyperzip-cli -- info
+---
 
-# 编译全部 Release 产物
-cargo build --release --workspace
-```
+## 使用
 
-### 打包分发
+### 桌面端
 
-- **GitHub Actions 自动打包**：推送 `v*` 标签会自动构建、发布 GitHub Release 并上传 `hyperzip`（`HyperZip-win-x64.zip` 便携包，内含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll` 与 `portable.flag`）。
-  - 手动运行 `.github/workflows/release.yml` 时默认只产出制品；填写 `tag` 输入则同时发布 Release。
-- **本地打包单文件版**：
-  ```powershell
-  cargo build --release -p hyperzip-gui --bin hyperzip
-  New-Item -ItemType Directory -Force -Path dist | Out-Null
-  Copy-Item -Force target\release\hyperzip.exe dist\HyperZip.exe
-  ```
+启动 `HyperZip.exe` 后，把压缩包或文件夹拖入窗口即可。使用搜索框实时筛选，按 `Space` 或双击任意条目预览，长时间任务可交给后台任务队列。
 
 ### 命令行示例
 
@@ -88,34 +76,61 @@ cargo build --release --workspace
 # 查看本机硬件加速能力与支持格式
 hzip info
 
-# E 核极速压缩与智能解压（完整参数请查阅 cli-guide.md）
+# E 核极速压缩与智能解压
 hzip a backup.zip ./src --preset fast --core-mode e-only
 hzip x backup.zip -o ./out --smart
 ```
 
-### 右键菜单与便携模式
+全部子命令与参数见 [`hzip` 命令行参考手册](./docs/zh-cn/user-guide/cli-guide.md)。
 
-- **注册 / 卸载右键菜单**（免管理员权限）：
-  ```powershell
-  .\dist\HyperZip.exe --register-shell
-  .\dist\HyperZip.exe --unregister-shell
-  ```
-- **绿色便携模式**：在 `HyperZip.exe` 同目录放置空文件 `portable.flag`（或 `hyperzip.portable` / `hyperzip.json`），或传入 `--portable` 参数 / 设置环境变量 `HYPERZIP_PORTABLE=1`。
+### 资源管理器右键菜单
+
+注册或卸载一级右键菜单项（无需管理员权限）：
+
+```powershell
+.\HyperZip.exe --register-shell
+.\HyperZip.exe --unregister-shell
+```
+
+### 绿色便携模式
+
+在 `HyperZip.exe` 同目录放置空文件 `portable.flag`（或 `hyperzip.portable` / `hyperzip.json`），或传入 `--portable` 参数 / 设置环境变量 `HYPERZIP_PORTABLE=1`。此时配置与密码本写在可执行文件同目录，而不是 `%APPDATA%`。
+
+---
+
+## 从源码构建
+
+```powershell
+cargo test --workspace
+cargo run -p hyperzip-gui --bin hyperzip
+cargo build --release --workspace
+```
+
+工具链要求、打包步骤与发布流水线详见 [构建与发布指南](./docs/zh-cn/developer-guide/building-and-release.md)。
 
 ---
 
 ## 文档导航
 
-完整文档提供 [**简体中文 (`docs/zh-cn/`)**](./docs/zh-cn/README.md) 与 [**English (`docs/en-us/`)**](./docs/en-us/README.md)：
+- [简体中文文档索引](./docs/zh-cn/README.md)
+- [English documentation index](./docs/en-us/README.md)
+
+### 用户指南
 
 | 文档 | 适用对象 | 内容说明 |
 | :--- | :--- | :--- |
-| [**安全与隐私**](./docs/zh-cn/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello |
-| [**支持格式与智能策略**](./docs/zh-cn/formats.md) | 所有用户 | 30 种格式说明、Smart Store/Extract、编码识别、分卷直读、容错恢复与路线图 |
-| [**`hzip` 命令行参考手册**](./docs/zh-cn/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
-| [**主题系统与外观指南**](./docs/zh-cn/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、外观微调与强调色派生 |
-| [**界面翻译指南**](./docs/zh-cn/i18n-locales.md) | 译者 / 社区贡献者 | 内置多语言说明（`ui/i18n.rs`）与翻译规范 |
-| [**系统架构设计文档**](./docs/zh-cn/architecture.md) | 开发者 / 贡献者 | Workspace 分层、源码模块说明、无锁流水线、安全校验阈值与 Shell 合并原理 |
+| [**安全与隐私**](./docs/zh-cn/user-guide/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello |
+| [**支持格式与智能策略**](./docs/zh-cn/user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Store/Extract、编码识别、分卷直读、容错恢复与路线图 |
+| [**`hzip` 命令行参考手册**](./docs/zh-cn/user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
+| [**主题系统与外观指南**](./docs/zh-cn/user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、外观微调与强调色派生 |
+
+### 开发者指南
+
+| 文档 | 适用对象 | 内容说明 |
+| :--- | :--- | :--- |
+| [**系统架构设计文档**](./docs/zh-cn/developer-guide/architecture.md) | 开发者 / 贡献者 | Workspace 分层、源码模块说明、无锁流水线、安全校验阈值与 Shell 合并原理 |
+| [**构建与发布指南**](./docs/zh-cn/developer-guide/building-and-release.md) | 开发者 / 维护者 | 本地构建、便携包打包、MSI/Winget 模板与 GitHub Actions 发布流水线 |
+| [**界面翻译指南**](./docs/zh-cn/developer-guide/i18n-locales.md) | 译者 / 社区贡献者 | 内置多语言说明（`ui/i18n.rs`）与翻译规范 |
 
 ---
 
@@ -134,11 +149,18 @@ hzip x backup.zip -o ./out --smart
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request，请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+欢迎提交 Issue 与 Pull Request。动手前请阅读 [CONTRIBUTING.zh-CN.md](./CONTRIBUTING.zh-CN.md)，了解工具链、测试命令、CI/CD 流水线与提交规范。
 
-## 开源协议
+## 安全
 
-本项目采用以下任一协议双许可开源：
+请勿在公开 Issue 中披露安全漏洞，报告方式见 [SECURITY.zh-CN.md](./SECURITY.zh-CN.md)。
 
-- [MIT 许可证](./LICENSE-MIT)
-- [Apache 许可证 2.0](./LICENSE-APACHE)
+## 更新日志
+
+发版记录见 [CHANGELOG.md](./CHANGELOG.md)。
+
+## 许可证
+
+本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE)（`LicenseRef-MITNC-1.1`）发布。注意：该协议属于**源代码可用（Source-Available）**协议，不属于 OSI 认证的开源协议。
+
+随包分发或静态链接的第三方组件（包括仅用于只读解压 `.rar` 的 RARLAB `libunrar`）仍受其各自协议约束，详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

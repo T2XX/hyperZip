@@ -10,10 +10,10 @@
 | :--- | :--- | :--- |
 | **ZIP 容器（完整读写）** | `.zip` | 支持 Store / Deflate (`zlib-rs`) / Zstd / BZip2；支持 AES-256 加密、归档注释与包内增删改（临时归档重建后原子替换原文件） |
 | **7z 容器（完整读写）** | `.7z` | 支持多线程 LZMA2 / LZMA / BZip2 / PPMd / Zstd；支持 AES-256 加密、文件名/头加密与包内增删改（解包到临时目录重建后原子替换原文件） |
-| **复合零落盘流式（完整读写）** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr` | 管道直连编解码，**全程零中间 `.tar` 临时文件落盘** |
+| **复合零落盘流式（完整读写）** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr`, `.tar.lz4`/`.tlz4` | 管道直连编解码，**全程零中间 `.tar` 临时文件落盘** |
 | **单流压缩（完整读写）** | `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.br` | 高速单文件流式压缩与解压（含 LZ4 Frame 与 Web Brotli） |
 | **ZIP 容器格式（按扩展名/魔数直读）** | `.apk`, `.jar`, `.war`, `.epub`, `.docx`, `.xlsx`, `.pptx`, `.vsix`, `.whl`, `.nupkg`, `.xpi`, `.odt`, `.ods`, `.odp`, `.cbz`, `.crx`, `.xap`, `.kmz`, `.ipa` | 自动按 ZIP 打开与提取（含 `.z00`–`.z99` 分卷识别），不抢占系统默认打开方式 |
-| **只读归档与安装包** | `.rar`/`.cbr` (含 RAR5 加密/固实/`.partN.rar`/`.r00`–`.r99` 多卷), `.cab`, `.lzh`/`.lha`, `.ar`/`.a`/`.lib`, `.deb`, `.cpio`, `.rpm`, `.msi`/`.msp`/`.mst`/`.cfb` (OLE + 内嵌 CAB + `[MSI-Contents]` 目录树还原), `.exe` (7z/RAR/ZIP SFX 自解压、**NSIS `NullsoftInst`、Inno Setup `zlb\x1a`**) | 支持直接浏览目录结构、解压提取、安全校验与内置轻量预览 |
+| **只读归档与安装包** | `.rar`/`.cbr` (含 RAR5 加密/固实/`.partN.rar`/`.r00`–`.r99` 多卷), `.cab`, `.lzh`/`.lha`, `.ar`/`.a`/`.lib`, `.deb`, `.cpio`, `.rpm`, `.msi`/`.msp`/`.mst`/`.cfb` (MSI `File`/`Directory`/`Component` 精确安装目录树 + 内嵌/外部 CAB；通用 CFB 回退视图), `.exe` (7z/RAR/ZIP SFX 自解压、**NSIS / Inno Setup 逐文件目录树还原**) | 支持直接浏览目录结构、解压提取、安全校验与内置轻量预览 |
 | **只读系统镜像** | `.iso` (**UDF ECMA-167** + ISO 9660 + Joliet), `.wim`/`.esd`/`.swm`, `.dmg`, `.vhd`, `.vhdx` | 优先解析 UDF 以完整支持 Win10/11 及 >4GB 镜像，支持浏览、提取与轻量预览 |
 
 > 扩展名别名同样会被识别：`.gzip`、`.zstd`、`.bzip2`、`.brotli`、`.tbz`、`.tar.zstd`；`.r00`–`.r99` 与 `.z00`–`.z99` 分别作为 RAR / ZIP 分卷后缀处理。
@@ -48,7 +48,7 @@
 
 - **编码自动嗅探与实时重解码**：自动识别历史归档中的 `UTF-8`、`GBK`、`GB18030`、`Shift-JIS`、`Big5`、`EUC-KR` 文件名；若遇极端编码冲突，可在 GUI 中一键手动切换编码并实时重解码。
 - **免解压轻量预览**：无需写入明文临时文件——选中文件按 `Space`（空格）或双击（`←`/`→`/`↑`/`↓` 切换），支持代码语法高亮、JSON 格式化、Markdown、常见图片与二进制 Hex 视图。
-- **一键哈希校验**：多线程并发计算 `BLAKE3` / `SHA-256` / `CRC32`，支持导出与验证标准 `.sha256` / `.blake3` 校验清单。
+- **一键哈希校验与国密签名**：多线程并发计算 `BLAKE3` / `SHA-256` / `SM3` / `CRC32`，支持导出与验证标准 `.sha256` / `.blake3` 校验清单；支持国密 **SM2 + SM3** 文件签名与验签（CLI `hzip sm2` 支持 `--key-file` / `HYPERZIP_SM2_SECRET_KEY` / `--secret-key-stdin` 安全读取私钥，GUI 校验弹窗内嵌操作区）。
 - **本地加密密码本**：基于 Windows 系统级加密保存常用解压密码，打开加密归档时可静默自动尝试解锁。
 
 ---
@@ -69,9 +69,9 @@
 
 | 模块 / 格式 | 当前状态 | 计划支持内容 |
 | :--- | :--- | :--- |
-| **`.wim` / `.esd` / `.swm`** | 仅解析 `MSWIM\0\0\0` 文件头与查找表，输出原始资源块（`.bin`）及 manifest | 接入 **`XPRESS` / `LZX` / `LZMS`（`.esd` 固实压缩）解码器**，并解析 Metadata / XML 还原真实目录树与文件名（支持直接提取 Win10/11 `install.esd`） |
-| **`.exe` 安装器（NSIS / Inno Setup）** | 已支持 NSIS (`NullsoftInst`) 与 Inno Setup (`zlb\x1a` + `Inno Setup Setup Data`) 签名识别，自动解压内嵌 zlib 头块（脚本/字符串可浏览）并转储压缩载荷；逐文件级目录树重建仍为实验性 | 后续补齐 NSIS/Inno 内部文件表逐条目还原（真实文件名与安装路径） |
-| **`.msi` 安装包进阶解析** | 支持 OLE 复合文档（CFB）流列表/提取、MSI 压缩流名解码及内嵌 `MSCF` CAB 自动展开；**已通过内嵌 CAB 还原 `[MSI-Contents]/<cab>/<真实路径>` 虚拟目录树**（含 `bin/app.exe`、`doc/readme.txt` 等真实安装文件名） | 后续补齐 MSI `File` / `Directory` / `Component` 表的精确映射（按真实安装目录布局还原，而非仅按 CAB 原始路径） |
+| **`.wim` / `.esd` / `.swm`** | 已支持 `MSWIM\0\0\0` 文件头、SWM 分卷自动发现、查找表、`FLAG_METADATA` 真实目录树/UTF-16LE 文件名/时间戳还原，以及 **Raw / XPRESS / LZX / LZMS（含 solid block）** 解压与 `manifest.xml` 预览 | 持续补齐真实世界 Win10/11 `install.esd` 大镜像回归样本与跨分卷固实块边界测试 |
+| **`.exe` 安装器（NSIS / Inno Setup）** | 已实现逐文件级目录树还原：NSIS 解析 `EW_EXTRACTFILE`/`SetOutPath` 脚本指令与 Unicode/ANSI 字符串表（支持固实/非固实 LZMA、Zlib、BZip2、Deflate）；Inno Setup 解析 `[Files]`/`[Dirs]` 表与数据块位置表（支持 Stored/Zlib/LZMA1/LZMA2/BZip2 载荷及校验和验证），支持浏览、预览、全量与按文件/目录选择性解压。非标准或无法解析的样本回退头块/原始载荷转储 | 密码加密的 Inno 安装包解压；外部 `.bin` 分卷在无基座文件时的手工拼卷 |
+| **`.msi` 安装包进阶解析** | 解析 `File` / `Component` / `Directory` 表并结合 `Media` 序号区间，**按真实安装布局还原相对目录树**（`short\|long` 取长文件名、递归解析 `DefaultDir`、跳过 `TARGETDIR` 根标记）；File 主键精确映射内嵌（`#cab`）或同目录外部 CAB，使用原生 FDI 按 CAB 顺序高效解压，支持浏览、预览、完整与按目录选择性提取。无 MSI 表的通用 CFB 文件仍回退到 OLE / `[MSI-Contents]` 视图 | 补丁与变换处理（`.msp` / `.mst`）以及按组件条件 / Feature 状态过滤 |
 | **`.iso` UDF 进阶兼容性** | 已实现纯 Rust **UDF（ECMA-167 / 1.02–2.60）** 只读解析（含 Type 2 Metadata 分区、多 extent、inline 文件及 ISO 9660/Joliet 回退） | 持续补齐真实世界 Win10/11 ISO、蓝光镜像及非常规 Extended Attributes / Allocation Extent 边界样本的兼容测试 |
 | **`.rar` / RAR5 边界** | 只读支持 RAR4/RAR5（含加密包/加密文件名、固实流式落盘、`.partN.rar` / `.r00` 分卷发现与 `PasswordRequired`/`WrongPassword` 错误区分） | 维持只读（受官方协议许可限制不支持创建 `.rar`）；后续补齐大型多卷/固实加密 RAR5 自动化回归样本 |
 | **`.dmg` / `.vhd` / `.vhdx`** | 基础容器段/分区表浏览与原始提取 | 后续计划支持 DMG 压缩块（zlib/bzip2/lzfse）按分区解压及 VHD/VHDX 内文件系统直读（NTFS/exFAT/FAT32） |

@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/Language-Rust%202021-DEA584?style=flat-square&logo=rust" alt="Language" />
   <img src="https://img.shields.io/badge/Formats-30%20Supported-2EA44F?style=flat-square" alt="Formats" />
-  <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License" />
+  <img src="https://img.shields.io/badge/License-MITNC--1.1-orange?style=flat-square" alt="License" />
 </p>
 
 <p>
@@ -26,7 +26,7 @@
 
 ## Overview
 
-**HyperZip** is a native Windows archive manager built in pure Rust. The GUI, the `hzip` CLI, and the Win11 shell extension all share `hyperzip-core`, `hyperzip-win`, the `hyperzip.json` config file, and the DPAPI-encrypted password vault (`vault.dpapi.json`).
+**HyperZip** is a native Windows archive manager built with Rust (with `.rar` read-only extraction provided by `libunrar`). The GUI, the `hzip` CLI, and the Win11 shell extension share `hyperzip-core`, `hyperzip-win`, the `hyperzip.json` config file, and the DPAPI-encrypted password vault (`vault.dpapi.json`).
 
 | Component | Binary | Description |
 | :--- | :--- | :--- |
@@ -47,75 +47,90 @@
 
 ---
 
-## Quick Start
+## Installation
 
-### Prerequisites
+### Requirements
 
-- Windows 10 (21H2+) or Windows 11 (`x86_64`)
-- Rust toolchain (`rustup` + `stable-x86_64-pc-windows-msvc`)
-- Visual Studio C++ Build Tools & Windows SDK (including `rc.exe` for icon/manifest embedding)
+- Windows 10 (21H2+) or Windows 11, `x86_64`
+- No runtime, WebView2, or installer required — the portable build is a single zip
 
-### Build & Run
+### Portable package
 
-```powershell
-# Run workspace unit and integration tests
-cargo test --workspace
+1. Download `HyperZip-win-x64.zip` from the [latest release](https://github.com/ns2250225/hyperZip/releases).
+2. Extract it anywhere (for example `D:\Tools\HyperZip`).
+3. Run `HyperZip.exe` for the GUI, or `hzip.exe` from a terminal.
 
-# Run the desktop app (egui native GUI)
-cargo run -p hyperzip-gui --bin hyperzip
+The extracted folder contains `HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, and `portable.flag`.
 
-# Run CLI
-cargo run -p hyperzip-cli -- info
+---
 
-# Build all release artifacts
-cargo build --release --workspace
-```
+## Usage
 
-### Packaging
+### Desktop app
 
-- **GitHub Actions release**: Push a `v*` tag to build, publish a GitHub Release, and upload `hyperzip` (`HyperZip-win-x64.zip` portable package with `HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, and `portable.flag`).
-  - Manual runs of `.github/workflows/release.yml` build artifacts only unless the `tag` input is provided.
-- **Local standalone build**:
-  ```powershell
-  cargo build --release -p hyperzip-gui --bin hyperzip
-  New-Item -ItemType Directory -Force -Path dist | Out-Null
-  Copy-Item -Force target\release\hyperzip.exe dist\HyperZip.exe
-  ```
+Launch `HyperZip.exe`, then drag archives or folders onto the window. Filter with the search box, preview any entry with `Space` or a double-click, and use the task queue for long-running jobs.
 
-### CLI Examples
+### CLI examples
 
 ```powershell
 # Inspect hardware acceleration and supported formats
 hzip info
 
-# Fast compression on E-cores & Smart Extract (see cli-guide.md for all commands)
+# Fast compression on E-cores & Smart Extract
 hzip a backup.zip ./src --preset fast --core-mode e-only
 hzip x backup.zip -o ./out --smart
 ```
 
-### Explorer Context Menu & Portable Mode
+See the [`hzip` CLI reference](./docs/en-us/user-guide/cli-guide.md) for every subcommand and flag.
 
-- **Register / unregister context menu** (no admin required):
-  ```powershell
-  .\dist\HyperZip.exe --register-shell
-  .\dist\HyperZip.exe --unregister-shell
-  ```
-- **Portable mode**: Place an empty `portable.flag` (or `hyperzip.portable` / `hyperzip.json`) beside `HyperZip.exe`, pass `--portable`, or set `HYPERZIP_PORTABLE=1`.
+### Explorer context menu
+
+Register or unregister the top-level context menu items (no administrator rights required):
+
+```powershell
+.\HyperZip.exe --register-shell
+.\HyperZip.exe --unregister-shell
+```
+
+### Portable mode
+
+Place an empty `portable.flag` (or `hyperzip.portable` / `hyperzip.json`) beside `HyperZip.exe`, pass `--portable`, or set `HYPERZIP_PORTABLE=1`. Configuration and the password vault are then stored next to the executables instead of `%APPDATA%`.
+
+---
+
+## Building from Source
+
+```powershell
+cargo test --workspace
+cargo run -p hyperzip-gui --bin hyperzip
+cargo build --release --workspace
+```
+
+Toolchain requirements, packaging steps, and the release pipeline are documented in [Build & Release](./docs/en-us/developer-guide/building-and-release.md).
 
 ---
 
 ## Documentation
 
-Full documentation is available in [**English (`docs/en-us/`)**](./docs/en-us/README.md) and [**简体中文 (`docs/zh-cn/`)**](./docs/zh-cn/README.md).
+- [English documentation index](./docs/en-us/README.md)
+- [简体中文文档索引](./docs/zh-cn/README.md)
+
+### User guide
 
 | Guide | Audience | Summary |
 | :--- | :--- | :--- |
-| [**Security & Privacy**](./docs/en-us/security-privacy.md) | All users | MotW, RTLO/double-extension blocking, Defender/AMSI, privacy packing, Windows Hello |
-| [**Supported Formats & Smart Engine**](./docs/en-us/formats.md) | All users | 30 formats, Smart Store/Extract, encoding detection, split volumes, recovery, roadmap |
-| [**`hzip` CLI Reference**](./docs/en-us/cli-guide.md) | CLI users / Ops | All `hzip.exe` subcommands, flags, hashing, recovery, vault, scripting |
-| [**Themes & Appearance**](./docs/en-us/themes.md) | Users | 9 preset accent seeds, Windows native materials, tuning sliders, and accent color derivation |
-| [**UI Translation Guide**](./docs/en-us/i18n-locales.md) | Translators | Built-in languages (`ui/i18n.rs`) and translation conventions |
-| [**System Architecture**](./docs/en-us/architecture.md) | Contributors | Workspace layout, module boundaries, lock-free pipeline, security thresholds, Explorer coalescing |
+| [**Security & Privacy**](./docs/en-us/user-guide/security-privacy.md) | All users | MotW, RTLO/double-extension blocking, Defender/AMSI, privacy packing, Windows Hello |
+| [**Supported Formats & Smart Engine**](./docs/en-us/user-guide/formats.md) | All users | 30 formats, Smart Store/Extract, encoding detection, split volumes, recovery, roadmap |
+| [**`hzip` CLI Reference**](./docs/en-us/user-guide/cli-guide.md) | CLI users / Ops | All `hzip.exe` subcommands, flags, hashing, recovery, vault, scripting |
+| [**Themes & Appearance**](./docs/en-us/user-guide/themes.md) | Users | 9 preset accent seeds, Windows native materials, tuning sliders, accent color derivation |
+
+### Developer guide
+
+| Guide | Audience | Summary |
+| :--- | :--- | :--- |
+| [**System Architecture**](./docs/en-us/developer-guide/architecture.md) | Contributors | Workspace layout, module boundaries, lock-free pipeline, security thresholds, Explorer coalescing |
+| [**Build & Release**](./docs/en-us/developer-guide/building-and-release.md) | Contributors / Maintainers | Local builds, portable packaging, MSI/Winget templates, GitHub Actions release workflow |
+| [**UI Translation Guide**](./docs/en-us/developer-guide/i18n-locales.md) | Translators | Built-in languages (`ui/i18n.rs`) and translation conventions |
 
 ---
 
@@ -134,13 +149,18 @@ Full documentation is available in [**English (`docs/en-us/`)**](./docs/en-us/RE
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request.
+Contributions are welcome. Read [CONTRIBUTING.md](./CONTRIBUTING.md) for the toolchain, test commands, CI/CD pipeline, and commit conventions before opening a pull request.
+
+## Security
+
+Please report vulnerabilities privately instead of opening a public issue — see [SECURITY.md](./SECURITY.md).
+
+## Changelog
+
+Release history is tracked in [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 
-Dual-licensed under either of:
+Source-available under the [MIT + No Capture License (MITNC-1.1)](./LICENSE) (`LicenseRef-MITNC-1.1`). Note: this is a source-available license, not an OSI-approved open-source license.
 
-- [MIT License](./LICENSE-MIT)
-- [Apache License, Version 2.0](./LICENSE-APACHE)
-
-at your option.
+Third-party components bundled with HyperZip (including RARLAB's `libunrar`, used strictly for read-only `.rar` extraction) remain under their respective licenses — see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

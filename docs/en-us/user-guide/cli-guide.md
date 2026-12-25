@@ -57,6 +57,8 @@ hzip a source.zip ./repo -x target/,node_modules/,.git/,*.tmp
 | `--privacy` | Strip timestamps/ACL/owner metadata and drop OS junk files |
 | `--delete-sources` | Delete source files after success |
 | `-x` / `--exclude <PATTERN>` | Exclude matching paths (comma-separated or repeatable, e.g. `-x target/,node_modules/,.git/,*.tmp`) |
+| `--gitignore` | Automatically load `.gitignore` rules from input directories |
+| `--template <NAME>` | Apply a saved compression template from `hyperzip.json` |
 | `--no-zip-parallel` | Disable chunk-parallel compression of large Zstd ZIP entries (single-frame output for stricter third-party compatibility; slower) |
 | `--json` | Emit NDJSON progress events |
 
@@ -123,6 +125,36 @@ hzip a out.zip ./extra -u
 
 # Delete specific entries (provide password when modifying encrypted .7z)
 hzip d out.zip "docs/old.pdf" "build/tmp.txt" -p "MyPassword"
+
+# Rename an entry inside a writable archive (aliases: rename / mv)
+hzip rn out.zip "docs/old.pdf" "docs/new.pdf" -p "MyPassword"
+
+# View, update, or clear a ZIP archive comment (in-place O(1), no rebuild)
+hzip comment out.zip
+hzip comment out.zip "release v2.0.0"
+hzip comment out.zip --clear
+```
+
+### Batch Operations (`batch-compress` / `batch-extract` / `batch-convert`)
+
+```powershell
+# Compress each input into its own separate archive (alias: bc)
+hzip batch-compress ./dir1 ./dir2 --to 7z -o ./out --preset balanced --gitignore
+
+# Extract multiple archives concurrently into same-named subfolders (alias: bx; --jobs defaults to auto 1..4)
+hzip batch-extract *.zip -o ./extracted --conflict rename --jobs 4
+
+# Batch-convert archives to another writable format (alias: bconv; --keep-password conflicts with --out-password)
+hzip batch-convert *.rar --to tar.zst -o ./converted --encoding auto --jobs 2
+```
+
+### Compression Templates (`hzip template`)
+
+```powershell
+# List, save, or remove shared compression templates stored in hyperzip.json
+hzip template list
+hzip template save release --format 7z --preset ultra --encrypt-headers --gitignore -x target/,node_modules/
+hzip template remove release
 ```
 
 ---
@@ -230,6 +262,23 @@ hzip hash --verify checksums.blake3
 
 ---
 
+## 5.5 SM2 + SM3 Signing & Verification (`hzip sm2`)
+
+GM/T 0003-2012 SM2 + SM3 file signing and verification using `.sm2` signature envelopes:
+
+```powershell
+# Generate an SM2 keypair (optional --dist-id, default 1234567812345678)
+hzip sm2 keygen
+
+# Sign a file or archive (prefer --key-file, --secret-key-stdin, or HYPERZIP_SM2_SECRET_KEY)
+hzip sm2 sign release.zip --key-file ./sm2.key -o release.zip.sm2
+
+# Verify a signature (optional --public-key enforces the signer identity)
+hzip sm2 verify release.zip --sig release.zip.sm2 --public-key <SEC1_HEX>
+```
+
+---
+
 ## 6. PAR2 Recovery Sets (`hzip par2`)
 
 Standard PAR2 2.0 recovery sets (slice-level Reed-Solomon) for long-term archives and repairing files damaged in transit:
@@ -296,12 +345,47 @@ hzip pw check "MyStr0ng!Pass#2026"
 
 ---
 
-## 9. Built-in Benchmark (`hzip bench`)
+## 9. Benchmark & Format Comparison Report (`hzip bench`)
+
+`hzip bench` runs two parts:
+1. **Format / compression-level comparison matrix**: compresses (and optionally extracts) the same corpus for each format × preset/level combination, measuring archive size, ratio (`archive / input`), savings, compression/decompression time and throughput (MB/s), and reporting best-ratio, fastest-compress, and fastest-extract winners.
+2. **Engine baseline micro-benchmarks**: keeps the original ZIP Fast compression, parallel vs single-threaded extraction speedup, streaming `tar.zst`, and 32 MB hash-throughput metrics.
+
+By default the corpus is 4,000 synthetic 4 KiB files (text tokens mixed with 25% random bytes to avoid extreme zip-bomb ratios), and the matrix compares `zip,7z,tar.zst,tar.gz` × `fast,balanced,ultra`.
 
 ```powershell
-# Run a 4,000-small-file parallel compression benchmark and hash throughput test
-hzip bench --small-files 4000
+# Default format × preset comparison
+hzip bench
+
+# Custom formats and presets
+hzip bench --formats zip,7z,tar.zst,tar.xz,tar.gz --presets fast,balanced,ultra
+
+# Explicit numeric levels (mutually exclusive with --presets; clamped per codec)
+# e.g. ZIP deflate -> 0..9, 7z -> 0..9, tar.zst -> 1..22, tar.br -> 0..11
+hzip bench --formats zip,7z,tar.zst --levels 1,5,9,15
+
+# Benchmark your own folder or single file, average 3 rounds, skip extraction timing
+hzip bench --input ./src --formats zip,7z,tar.zst --presets fast,balanced --rounds 3 --skip-extract
+
+# Export Markdown, CSV, standalone HTML, and JSON reports at once (--report is repeatable)
+hzip bench --small-files 2000 --report bench.md --report bench.csv --report bench.html --report bench.json
+
+# Structured JSON output (legacy baseline keys preserved, plus comparison and reports)
+hzip --json bench --formats zip,7z --presets fast,balanced
 ```
+
+| Flag | Description |
+| :--- | :--- |
+| `--small-files <N>` | Number of synthetic ~4 KiB files (default `4000`) |
+| `--formats <LIST>` | Comma-separated formats (default `zip,7z,tar.zst,tar.gz`). Supports `zip`, `7z`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `tar.br`, `tar.lz4` and aliases (`tgz`, `tzst`, ...). Single-stream formats (`.gz`, `.zst`, etc.) require `--input <single file>` |
+| `--presets <LIST>` | Comma-separated presets (`fast,balanced,ultra`; default all three). Conflicts with `--levels` |
+| `--levels <LIST>` | Comma-separated explicit levels (e.g. `1,5,9`), clamped to each codec's valid range. Conflicts with `--presets` |
+| `--input <PATH>` | Use a custom file or directory instead of the synthetic corpus |
+| `--rounds <N>` | Rounds per combination; results are averaged (default `1`) |
+| `--skip-extract` | Measure compression ratio and compression speed only |
+| `--report <PATH>` / `--output <PATH>` | Write report files inferred by extension: `.md`, `.csv`, `.html` (self-contained styled report), or `.json`. Repeat `--report` to write multiple formats |
+
+> `--json` prints one JSON object: legacy fields (`zip_compress_ms`, `parallel_speedup_x`, `tar_zst_stream_ms`, `blake3_32mb_mb_per_sec`, ...) remain unchanged, while `comparison.rows` holds per-combination `format`, `codec`, `preset`, `level`, `archive_bytes`, `ratio_percent`, `savings_percent`, `compress_ms`, `compress_mb_s`, `extract_ms` (`null` when skipped), and `extract_mb_s`. Single-stream formats (such as `.zst`) compress one file only; use `.tar.zst` for multi-file corpora.
 
 ---
 
@@ -337,6 +421,7 @@ Completion and query output:
 | `t` / `hash --verify` / `repair` / `diff` / `pw check` | JSON for the corresponding report object |
 | `split` / `join` | `{"volumes":[...]}` / `{"output":"...","bytes":N}` |
 | `info` | Diagnostics plus format-capability JSON |
+| `bench` | Engine baseline metrics + `comparison` format/level matrix + `reports` exported paths |
 | `vault list` / `pw gen` | Label list / `{"password":"...","strength":{...}}` (plaintext password is emitted) |
 
 > Without `--json`, progress lines go to stderr and human-readable results go to stdout.

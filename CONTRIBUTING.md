@@ -1,48 +1,53 @@
+<div align="center">
 
-# 贡献指南（CONTRIBUTING）
+# Contributing to HyperZip
 
-感谢你关注并参与 **HyperZip** 的开发！本指南说明本地环境搭建、代码约定和提交 Pull Request 的流程。
+<b>English</b> | <a href="./CONTRIBUTING.zh-CN.md">简体中文</a>
+
+</div>
+
+Thanks for your interest in **HyperZip**! This guide covers the local toolchain, code conventions, the CI/CD pipeline, and the pull request process.
 
 ---
 
-## 1. 开发环境要求
+## 1. Toolchain Requirements
 
-- **操作系统**：Windows 10 (21H2+) 或 Windows 11（x64）
-- **Rust 工具链**：`rustup` + `stable-x86_64-pc-windows-msvc`
+- **OS**: Windows 10 (21H2+) or Windows 11 (`x64`)
+- **Rust**: `rustup` + `stable-x86_64-pc-windows-msvc`
   ```powershell
-  # 若未安装 Rustup，可通过 winget 快速安装
+  # Install Rustup via winget if it is not available yet
   winget install --id Rustlang.Rustup -e
   ```
-- **C++ 生成工具与 SDK**：Visual Studio C++ 生成工具（含 `MSVC` 与 `Windows SDK` 中的 `rc.exe`，用于嵌入图标与高 DPI 清单）
-- **镜像配置**：仓库根目录 [.cargo/config.toml](.cargo/config.toml) 已预配置 `rsproxy.cn` 稀疏索引与 Windows 静态 CRT（`+crt-static`）链接参数。
+- **C++ Build Tools & SDK**: Visual Studio C++ Build Tools (including `MSVC` and `rc.exe` from the Windows SDK, used to embed the icon and the high-DPI manifest)
+- **Mirror & linker flags**: the repository-level [.cargo/config.toml](.cargo/config.toml) already configures the `rsproxy.cn` sparse index and the Windows static CRT (`+crt-static`) link flags.
 
 ---
 
-## 2. 常用开发命令
+## 2. Common Commands
 
 ```powershell
-# 1. 快速检查整个工作区编译状态
+# 1. Fast compile check for the entire workspace
 cargo check --workspace
 
-# 2. 运行全部单元测试与集成/安全测试
+# 2. Run all unit, integration, and security tests
 cargo test --workspace
 
-# 3. 开发模式启动桌面端原生 GUI
+# 3. Launch the desktop GUI in development mode
 cargo run -p hyperzip-gui --bin hyperzip
 
-# 4. 编译全部 Release 产物（hyperzip.exe / hzip.exe / hyperzip_shell.dll）
+# 4. Build every release artifact (hyperzip.exe / hzip.exe / hyperzip_shell.dll)
 cargo build --release --workspace
 
-# 5. 运行 Criterion 微基准测试
+# 5. Run Criterion micro-benchmarks
 cargo bench -p hyperzip-core
 
-# 6. （可选）从 assets/hyperzip.svg 重新生成图标
+# 6. (Optional) Regenerate icons from assets/hyperzip.svg
 cargo run --release -p hyperzip-gui --example gen_icon
 ```
 
-### 模糊测试（Fuzzing）
+### Fuzzing
 
-`fuzz/` 独立于主工作区，需在安装 `cargo-fuzz` 与 nightly 工具链后运行：
+`fuzz/` is excluded from the main workspace. Install `cargo-fuzz` and the nightly toolchain first:
 
 ```powershell
 rustup toolchain install nightly
@@ -52,56 +57,81 @@ cargo +nightly fuzz run fuzz_parsers --manifest-path fuzz/Cargo.toml
 
 ---
 
-## 3. 代码组织与设计约定
+## 3. Code Organization & Design Rules
 
-- **分层边界**：
-  - `crates/hyperzip-win`：仅放 Windows 原生 API 封装（SIMD/大小核调度、DPAPI、NTFS 预分配、`ITaskbarList3`、剪贴板 `CF_HDROP`、虚拟拖拽、DWM 强调色、MotW、AMSI/Defender、Windows Hello、Shell 注册与批处理合并）。
-  - `crates/hyperzip-core`：核心压缩/解压引擎、格式后端、安全盾、容错恢复、哈希、强密码/弱口令检测、编码探测与共享配置，不得引入任何 GUI 依赖。
-  - `crates/hyperzip-shell`：Windows 11 `IExplorerCommand` COM DLL，保持轻量。
-  - `crates/hyperzip-cli`：`hzip.exe` 命令行工具。
-  - `crates/hyperzip-gui`：桌面端 `hyperzip.exe`，逻辑代码位于 `src/app/`（`mod.rs`、`worker.rs`、`queue.rs`、`helpers.rs`）与 `src/filter.rs`，全部界面与样式代码集中位于 `src/ui/`（`mod.rs`、`dialogs.rs`、`queue_panel.rs`、`quick_task.rs`、`table.rs`、`preview.rs`、`fonts.rs`、`i18n.rs`、`theme.rs`），方便自定义 UI 且避免单文件过大。
-- **元数据继承**：根 `Cargo.toml` 的 `[workspace.package]` 定义了统一的 `version`、`edition`、`authors`、`license`、`description`，新增 crate 请优先通过 `*.workspace = true` 继承。
-- **安全约定**：
-  - 所有解压路径必须经过 `hyperzip_core::security::sanitize_archive_path` 校验，拦截 Zip Slip、绝对路径、盘符前缀、NTFS ADS 与 Windows 保留设备名。
-  - 流式解压应接入 `ZipBombGuard` 实时计数熔断。
-  - 涉及敏感信息（如密码本）必须走 Windows DPAPI，并使用 `zeroize` 清理内存。
-  - 解压默认开启 MotW (`:Zone.Identifier`) 继承与 RTLO 双向反转字符硬拦截（`block_rtlo_names = true`）。
-- **无控制台黑框**：`hyperzip-gui` 使用 `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`，右键菜单与 Shell 动作不得弹出 cmd/powershell 黑框。
+- **Layer boundaries**:
+  - `crates/hyperzip-win`: Windows native API wrappers only (SIMD / P-E core scheduling, DPAPI, NTFS preallocation, `ITaskbarList3`, `CF_HDROP` clipboard, virtual drag-out, DWM accent color, MotW, AMSI/Defender, Windows Hello, shell registration and batch coalescing).
+  - `crates/hyperzip-core`: compression/extraction engine, format backends, security shield, fault recovery, hashing, password strength checks, encoding detection, and shared config. No GUI dependency is allowed here.
+  - `crates/hyperzip-shell`: the Windows 11 `IExplorerCommand` COM DLL — keep it lightweight.
+  - `crates/hyperzip-cli`: the `hzip.exe` command-line tool.
+  - `crates/hyperzip-gui`: the `hyperzip.exe` desktop app. Logic lives in `src/app/` (`mod.rs`, `state.rs`, `launch.rs`, `lifecycle.rs`, `appearance.rs`, `clipboard.rs`, `vault.rs`, `queue.rs`, `helpers.rs`, `worker.rs` + `worker/`) and `src/filter.rs`; all UI and styling code is centralized in `src/ui/` (`mod.rs`, `main_window.rs` + `main_window/`, `toolbar.rs`, `panels.rs`, `adv_search.rs`, `batch_convert.rs`, `browser_actions.rs`, `dialogs.rs` + `dialogs/`, `queue_panel.rs`, `quick_task.rs`, `table.rs`, `preview.rs` + `preview/`, `fonts.rs`, `i18n.rs` + `i18n/`, `theme.rs` + `theme/`).
+- **Metadata inheritance**: the root `Cargo.toml` `[workspace.package]` defines the shared `version`, `edition`, `authors`, `license`, and `description`. New crates should inherit them via `*.workspace = true`.
+- **Security rules**:
+  - Every extraction path must pass through `hyperzip_core::security::sanitize_archive_path`, which blocks Zip Slip, absolute paths, drive prefixes, NTFS ADS, and Windows reserved device names.
+  - Streaming extraction must be wired into `ZipBombGuard` for live ratio/size cut-offs.
+  - Sensitive material (for example the password vault) must go through Windows DPAPI and be wiped with `zeroize`.
+  - MotW (`:Zone.Identifier`) inheritance and hard blocking of RTLO/bidi names (`block_rtlo_names = true`) are enabled by default.
+- **No console flash**: `hyperzip-gui` uses `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]`; shell actions must never spawn a visible `cmd`/`powershell` window.
 
 ---
 
-## 4. Commit 与 Pull Request 规范
+## 4. Documentation Rules
 
-### Commit 消息格式
+- Documentation lives in `docs/`, split by language (`zh-cn/`, `en-us/`), and each language is further split into:
+  - `user-guide/`: end-user material (formats, security & privacy, CLI reference, themes).
+  - `developer-guide/`: contributor material (architecture, build & release, UI translation).
+- **The two languages must stay in one-to-one sync**: when a document is added, renamed, or removed, mirror the change on the other side with the same file name and section order.
+- When CLI flags, defaults, or behavior change, update `user-guide/cli-guide.md` in both languages. When the release pipeline changes, update `developer-guide/building-and-release.md`.
+- The root `README.md` / `README.zh-CN.md` stay user-facing (overview, installation, usage, documentation index, license). Build and CI details belong in `docs/*/developer-guide/`.
 
-采用 Conventional Commits 风格：
+---
 
-- `feat:` 新功能
-- `fix:` 修复问题
-- `refactor:` 重构（不改变外部行为）
-- `perf:` 性能优化
-- `docs:` 文档更新
-- `test:` 新增或修改测试
-- `chore:` 构建配置、依赖或杂项
-- `translate:` 语言翻译
+## 5. CI/CD & Releases
 
-示例：
+The repository has three workflows: [.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/release.yml](.github/workflows/release.yml), and [.github/workflows/fuzz.yml](.github/workflows/fuzz.yml).
+
+- **CI (`ci.yml`)**: on pushes and pull requests to `main`, runs `cargo fmt --all -- --check`, `cargo check --workspace --tests`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on `windows-latest`.
+- **Release (`release.yml`)**: triggered by pushing a `v*` tag or manually via `workflow_dispatch` with an optional `tag` input.
+  - **`verify` job**: runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+  - **`build` job**: on `windows-latest`, compiles `hyperzip-gui`, `hyperzip-cli`, and `hyperzip-shell` with static CRT, packages `HyperZip-win-x64.zip` (`HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `portable.flag`), and uploads it as the `hyperzip` artifact.
+  - **`release` job**: runs only for tag pushes or a non-empty `tag` input; extracts the matching version section from `CHANGELOG.md` (falling back to the last commit message) and publishes `dist/*` as GitHub Release assets.
+- **Fuzz (`fuzz.yml`)**: runs weekly (Mondays 03:00 UTC) or via `workflow_dispatch` to execute `cargo fuzz run fuzz_parsers`.
+- Full build, packaging, and release steps: [Build & Release](docs/en-us/developer-guide/building-and-release.md).
+
+---
+
+## 6. Commit & Pull Request Conventions
+
+### Commit messages
+
+Follow Conventional Commits:
+
+- `feat:` new feature
+- `fix:` bug fix
+- `refactor:` refactor without external behavior change
+- `perf:` performance improvement
+- `docs:` documentation
+- `test:` new or updated tests
+- `chore:` build config, dependencies, or chores
+- `translate:` localization changes
+
+Examples:
 
 ```text
 fix: coalesce multi-select Explorer right-click compression into a single archive
 refactor: split hyperzip-gui app.rs into modular files
 ```
 
-### 提交 PR 前自检清单
+### Pre-PR checklist
 
-1. 本地运行 `cargo test --workspace` 且全部通过。
-2. 未引入无意义的编译警告或临时调试文件。
-3. 变更涉及核心解析器、安全策略或公共 API 时，已在 `crates/hyperzip-core/tests/` 补充对应测试。
-4. 同步更新相关文档（如 `README.md`、`docs/`）。
+1. `cargo test --workspace` passes locally.
+2. No meaningless compiler warnings and no leftover debug files.
+3. Changes to core parsers, security policies, or public APIs come with tests in `crates/hyperzip-core/tests/`.
+4. Related documentation is updated (`README.md` / `docs/`, both languages).
 
 ---
 
-## 5. 问题反馈与安全漏洞
+## 7. Issues & Security Reports
 
-- **功能建议与 Bug**：请在 Issue 中附上复现步骤、操作系统版本、Rust 版本以及（如适用）最小复现归档样本信息。
-- **安全漏洞**（如路径穿越绕过、解压炸弹未拦截、解析器崩溃/越界）：请勿在公开 Issue 中直接披露可利用 PoC，建议通过私密渠道联系维护者并附带复现说明。
+- **Feature requests and bugs**: include reproduction steps, OS version, Rust version, and — when relevant — a minimal archive sample. Use the issue templates in `.github/ISSUE_TEMPLATE/`.
+- **Security vulnerabilities** (path traversal bypasses, undetected zip bombs, parser crashes/out-of-bounds): do not publish a working PoC in a public issue. Report privately as described in [SECURITY.md](SECURITY.md).
