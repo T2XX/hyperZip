@@ -107,7 +107,7 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 
 ### `verify` 任务 —— Verify (Clippy & Tests)
 
-1. `actions/checkout@v4` 检出代码，`dtolnay/rust-toolchain@stable`（含 `clippy` 组件）安装工具链。
+1. `actions/checkout@v6` 检出代码，`dtolnay/rust-toolchain@stable`（含 `clippy` 组件）安装工具链。
 2. `Swatinem/rust-cache@v2`（缓存键 `verify`）复用 `target/` 缓存。
 3. 执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`；任一命令返回非零退出码即阻断后续构建与发布。MSVC 静态 CRT 参数由仓库内置 `.cargo/config.toml` 提供。
 
@@ -115,7 +115,7 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 
 仅在 `verify` 成功后执行：
 
-1. `actions/checkout@v4` —— 检出打标签（或手动触发）对应的提交。
+1. `actions/checkout@v6` —— 检出打标签（或手动触发）对应的提交。
 2. `dtolnay/rust-toolchain@stable` —— 安装 stable MSVC 工具链。
 3. `Swatinem/rust-cache@v2`（缓存键 `portable`）—— 复用 `target/` 缓存加速构建。
 4. 以 `RUSTFLAGS="-C target-feature=+crt-static"` 执行：

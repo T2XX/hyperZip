@@ -107,7 +107,7 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 
 ### `verify` job — Verify (Clippy & Tests)
 
-1. Checks out the commit with `actions/checkout@v4` and installs stable Rust (with the `clippy` component) via `dtolnay/rust-toolchain@stable`.
+1. Checks out the commit with `actions/checkout@v6` and installs stable Rust (with the `clippy` component) via `dtolnay/rust-toolchain@stable`.
 2. Reuses `target/` via `Swatinem/rust-cache@v2` with cache key `verify`.
 3. Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. Any non-zero exit blocks build and release. Static CRT flags come from the repository's `.cargo/config.toml`.
 
@@ -115,7 +115,7 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 
 Runs only after `verify` succeeds:
 
-1. `actions/checkout@v4` — checkout the tagged (or dispatched) commit.
+1. `actions/checkout@v6` — checkout the tagged (or dispatched) commit.
 2. `dtolnay/rust-toolchain@stable` — install the stable MSVC toolchain.
 3. `Swatinem/rust-cache@v2` with cache key `portable` — reuse `target/` between runs.
 4. Build with `RUSTFLAGS="-C target-feature=+crt-static"`:
