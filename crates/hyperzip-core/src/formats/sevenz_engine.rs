@@ -53,10 +53,7 @@ fn open_7z_reader(
 }
 
 /// List all entries in a `.7z` archive (supports encrypted headers via password candidates).
-pub fn list_7z(
-    path: &Path,
-    passwords: &[String],
-) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
+pub fn list_7z(path: &Path, passwords: &[String]) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let mv_meta = MultiVolumeReader::open(path)?;
     let vol_count = mv_meta.volume_count();
     let archive_size = mv_meta.total_len();
@@ -159,7 +156,11 @@ fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
             let lv = opts.level.unwrap_or(6).clamp(0, 9) as u32;
             let mut lz = LzmaOptions::from_level(lv);
             if let Some(dict_mb) = opts.dict_size_mb {
-                lz.set_dictionary_size(dict_mb.saturating_mul(1024 * 1024).clamp(65536, 256 * 1024 * 1024));
+                lz.set_dictionary_size(
+                    dict_mb
+                        .saturating_mul(1024 * 1024)
+                        .clamp(65536, 256 * 1024 * 1024),
+                );
             }
             EncoderConfiguration::new(EncoderMethod::LZMA).with_options(EncoderOptions::Lzma(lz))
         }
@@ -192,10 +193,9 @@ fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
     if let Some(ref pwd) = opts.password {
         if !pwd.is_empty() {
             methods.push(
-                EncoderConfiguration::new(EncoderMethod::AES256_SHA256)
-                    .with_options(EncoderOptions::Aes(AesEncoderOptions::new(Password::from(
-                        pwd.as_str(),
-                    )))),
+                EncoderConfiguration::new(EncoderMethod::AES256_SHA256).with_options(
+                    EncoderOptions::Aes(AesEncoderOptions::new(Password::from(pwd.as_str()))),
+                ),
             );
         }
     }
@@ -406,14 +406,14 @@ pub fn extract_7z(
             return Ok(true);
         };
 
-        let mut out_file = match hyperzip_win::fs_io::create_preallocated_file(&out_path, entry.size())
-        {
-            Ok(f) => f,
-            Err(e) => {
-                fatal_err = Some(HyperError::Io(e));
-                return Ok(false);
-            }
-        };
+        let mut out_file =
+            match hyperzip_win::fs_io::create_preallocated_file(&out_path, entry.size()) {
+                Ok(f) => f,
+                Err(e) => {
+                    fatal_err = Some(HyperError::Io(e));
+                    return Ok(false);
+                }
+            };
 
         let mut buf = [0u8; 64 * 1024];
         let mut entry_written = 0u64;
@@ -462,9 +462,9 @@ pub fn extract_7z(
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
             // Map the approximate stream position (cumulative uncompressed bytes) onto a volume.
             let (cur_vol, total_vols) = if vol_count > 1 && total_bytes_expected > 0 {
-                let pos_est = (cum_uncompressed as u128 * vol_ends.last().copied().unwrap_or(0) as u128
-                    / total_bytes_expected as u128)
-                    as u64;
+                let pos_est = (cum_uncompressed as u128
+                    * vol_ends.last().copied().unwrap_or(0) as u128
+                    / total_bytes_expected as u128) as u64;
                 let idx = vol_ends
                     .iter()
                     .position(|&end| pos_est < end)
@@ -538,7 +538,11 @@ pub fn read_7z_entry_bytes(
 
     reader
         .for_each_entries(|entry, data| {
-            let norm = entry.name().replace('\\', "/").trim_matches('/').to_string();
+            let norm = entry
+                .name()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
             if norm == target {
                 let mut buf = Vec::new();
                 let mut limited = data.take(max_bytes as u64);
@@ -557,18 +561,35 @@ pub fn read_7z_entry_bytes(
 }
 
 /// Test `.7z` archive integrity and security policy compliance.
+///
+/// `max_entry_bytes` / `max_total_bytes` bound the work: when set, entries
+/// larger than the per-entry cap and every entry past the cumulative
+/// decompression budget are skipped (counted in `skipped_entries`).
 pub fn test_7z(
     archive_path: &Path,
     opts: &ExtractOptions,
     passwords: &[String],
     cancel: &CancelToken,
+    max_entry_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
+    progress: Option<&ProgressCallback>,
 ) -> HyperResult<TestReport> {
     let start = Instant::now();
     let (mut reader, _) = open_7z_reader(archive_path, passwords)?;
+    // Multi-core LZMA2 decoding for the verification stream.
+    let threads = opts.threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    });
+    reader.set_thread_count(threads.clamp(1, 64) as u32);
+    let total_entries = reader.archive().files.len();
     let guard = ZipBombGuard::new(opts.security.clone());
     let dummy_root = Path::new(".");
 
     let mut checked = 0usize;
+    let mut skipped = 0usize;
+    let mut verified_bytes = 0u64;
     let mut corrupted = Vec::new();
     let mut security_alerts = Vec::new();
 
@@ -583,17 +604,45 @@ pub fn test_7z(
         if let Err(e) = guard.check_entry_header(&name, 0, entry.size()) {
             security_alerts.push(e.to_string());
         }
-        checked += 1;
-        if let Err(e) = std::io::copy(data, &mut std::io::sink()) {
-            corrupted.push(CorruptEntryReport {
-                entry_path: name,
-                reason: e.to_string(),
-                offset: None,
-            });
+        let over_budget = max_total_bytes.is_some_and(|limit| verified_bytes >= limit);
+        if !over_budget && !max_entry_bytes.is_some_and(|limit| entry.size() > limit) {
+            checked += 1;
+            let mut guarded = GuardedSink {
+                guard: &guard,
+                entry_path: &name,
+                written: 0,
+                cancel,
+            };
+            match std::io::copy(data, &mut guarded) {
+                Ok(n) => {
+                    verified_bytes = verified_bytes.saturating_add(n);
+                }
+                Err(e) => {
+                    if e.get_ref()
+                        .is_some_and(|r| r.to_string().contains("cancelled"))
+                    {
+                        return Ok(false);
+                    }
+                    let msg = e.to_string();
+                    if msg.contains("limit") || msg.contains("ratio") {
+                        security_alerts.push(msg);
+                    } else {
+                        corrupted.push(CorruptEntryReport {
+                            entry_path: name,
+                            reason: msg,
+                            offset: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            skipped += 1;
         }
+        crate::health::emit_health_progress(progress, "health", checked + skipped, total_entries);
         Ok(true)
     });
 
+    cancel.check()?;
     if let Err(e) = res {
         corrupted.push(CorruptEntryReport {
             entry_path: "<7z stream>".to_string(),
@@ -607,6 +656,7 @@ pub fn test_7z(
         format: ArchiveFormat::SevenZ,
         ok: corrupted.is_empty() && security_alerts.is_empty(),
         checked_entries: checked,
+        skipped_entries: skipped,
         corrupted_entries: corrupted,
         security_alerts,
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -621,10 +671,19 @@ pub fn modify_7z(
     opts: &CompressOptions,
     passwords: &[String],
     cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
 ) -> HyperResult<()> {
     let tmp_dir = tempfile::tempdir()?;
     let extract_opts = ExtractOptions::default();
-    extract_7z(archive_path, tmp_dir.path(), &extract_opts, passwords, cancel, None)?;
+    let extract_prog = crate::progress::scale_progress(progress, "modify", 0.0, 50.0);
+    extract_7z(
+        archive_path,
+        tmp_dir.path(),
+        &extract_opts,
+        passwords,
+        cancel,
+        extract_prog.as_ref(),
+    )?;
 
     let delete_set: HashSet<String> = delete_paths
         .iter()
@@ -632,7 +691,12 @@ pub fn modify_7z(
         .collect();
     let replace_set: HashSet<String> = add_files
         .iter()
-        .map(|f| f.archive_path.replace('\\', "/").trim_matches('/').to_string())
+        .map(|f| {
+            f.archive_path
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string()
+        })
         .collect();
 
     let mut rebuilt_files: Vec<InputFile> = Vec::new();
@@ -660,8 +724,172 @@ pub fn modify_7z(
     }
     rebuilt_files.extend_from_slice(add_files);
 
-    let tmp_out = archive_path.with_extension("7z.hzip_tmp");
-    create_7z(&tmp_out, &rebuilt_files, opts, cancel, None)?;
-    std::fs::rename(&tmp_out, archive_path)?;
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_out = tempfile::NamedTempFile::new_in(parent)?;
+    let tmp_out_path = tmp_out.path().to_path_buf();
+    let create_prog = crate::progress::scale_progress(progress, "modify", 50.0, 50.0);
+    create_7z(
+        &tmp_out_path,
+        &rebuilt_files,
+        opts,
+        cancel,
+        create_prog.as_ref(),
+    )?;
+    tmp_out
+        .persist(archive_path)
+        .map_err(|e| HyperError::Io(e.error))?;
     Ok(())
+}
+
+/// Rename a single file or directory entry inside a `.7z` archive.
+pub fn rename_7z_entry(
+    archive_path: &Path,
+    old_path: &str,
+    new_path: &str,
+    opts: &CompressOptions,
+    passwords: &[String],
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<()> {
+    rename_7z_entries(
+        archive_path,
+        &[(old_path.to_string(), new_path.to_string())],
+        opts,
+        passwords,
+        cancel,
+        progress,
+    )
+}
+
+/// Rename and/or move multiple entries inside a `.7z` archive with only one extraction
+/// and one archive rebuild (instead of rebuilding once per selected entry).
+/// Preserves source encryption password on the rebuilt archive when it was encrypted.
+pub fn rename_7z_entries(
+    archive_path: &Path,
+    mappings: &[(String, String)],
+    opts: &CompressOptions,
+    passwords: &[String],
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<()> {
+    let rules: Vec<(String, String)> = mappings
+        .iter()
+        .map(|(o, n)| {
+            (
+                o.replace('\\', "/").trim_matches('/').to_string(),
+                n.replace('\\', "/").trim_matches('/').to_string(),
+            )
+        })
+        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && o != n)
+        .collect();
+    if rules.is_empty() {
+        return Ok(());
+    }
+
+    // Detect source encryption so we never strip or unexpectedly add passwords.
+    let (src_info, _) = list_7z(archive_path, passwords)?;
+    let matched_pwd = open_7z_reader(archive_path, passwords)
+        .ok()
+        .and_then(|(_, p)| p);
+
+    let tmp_dir = tempfile::tempdir()?;
+    let extract_prog = crate::progress::scale_progress(progress, "rename", 0.0, 50.0);
+    extract_7z(
+        archive_path,
+        tmp_dir.path(),
+        &ExtractOptions::default(),
+        passwords,
+        cancel,
+        extract_prog.as_ref(),
+    )?;
+
+    crate::formats::apply_extracted_renames(tmp_dir.path(), &rules)?;
+
+    let mut rebuilt_files: Vec<InputFile> = Vec::new();
+    for entry in walkdir::WalkDir::new(tmp_dir.path()).into_iter().flatten() {
+        cancel.check()?;
+        if entry.path() == tmp_dir.path() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(tmp_dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = entry.metadata()?;
+        rebuilt_files.push(InputFile {
+            disk_path: entry.path().to_path_buf(),
+            archive_path: rel,
+            size: if meta.is_file() { meta.len() } else { 0 },
+            is_dir: meta.is_dir(),
+        });
+    }
+
+    let mut rebuild_opts = opts.clone();
+    if rebuild_opts
+        .password
+        .as_deref()
+        .map(|p| p.is_empty())
+        .unwrap_or(true)
+    {
+        rebuild_opts.password = None;
+        if src_info.has_encrypted_entries {
+            if let Some(pwd) = matched_pwd.or_else(|| passwords.first().cloned()) {
+                rebuild_opts.password = Some(pwd);
+            }
+        } else {
+            rebuild_opts.encrypt_headers = false;
+        }
+    }
+
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_out = tempfile::NamedTempFile::new_in(parent)?;
+    let tmp_out_path = tmp_out.path().to_path_buf();
+    let create_prog = crate::progress::scale_progress(progress, "rename", 50.0, 50.0);
+    create_7z(
+        &tmp_out_path,
+        &rebuilt_files,
+        &rebuild_opts,
+        cancel,
+        create_prog.as_ref(),
+    )?;
+    tmp_out
+        .persist(archive_path)
+        .map_err(|e| HyperError::Io(e.error))?;
+    Ok(())
+}
+
+struct GuardedSink<'a> {
+    guard: &'a ZipBombGuard,
+    entry_path: &'a str,
+    written: u64,
+    cancel: &'a CancelToken,
+}
+
+impl std::io::Write for GuardedSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "operation cancelled",
+            ));
+        }
+        let n = buf.len() as u64;
+        self.written = self.written.saturating_add(n);
+        self.guard
+            .record_written_bytes(self.entry_path, n, self.written, 0)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

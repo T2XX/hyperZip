@@ -9,6 +9,7 @@
 
 use crate::types::{ProgressCallback, ProgressEvent};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Minimum interval between streaming progress events (throttle window).
@@ -59,6 +60,23 @@ pub fn emit_streaming_progress(
         current_volume: 0,
         total_volumes: 0,
     });
+}
+
+/// Map an inner operation's 0–100% progress onto the `[base, base + span]` range
+/// of a larger composite operation (e.g. extract-then-recompress modify).
+pub fn scale_progress(
+    progress: Option<&ProgressCallback>,
+    stage: &str,
+    base: f32,
+    span: f32,
+) -> Option<ProgressCallback> {
+    let cb = progress?.clone();
+    let stage = stage.to_string();
+    Some(Arc::new(move |mut ev: ProgressEvent| {
+        ev.stage = stage.clone();
+        ev.percent = base + ev.percent * span / 100.0;
+        cb(ev);
+    }))
 }
 
 /// A `Read` wrapper that emits throttled streaming progress events while the
@@ -138,7 +156,9 @@ impl<R: Read> ProgressReader<R> {
             }
         }
         self.last_emit = Some(now);
-        let processed_bytes = self.base_processed_bytes.saturating_add(self.file_processed);
+        let processed_bytes = self
+            .base_processed_bytes
+            .saturating_add(self.file_processed);
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
         cb(ProgressEvent {
             stage: self.stage.to_string(),
@@ -223,7 +243,17 @@ mod tests {
     #[test]
     fn progress_reader_without_callback_is_transparent() {
         let data = vec![1u8; 4096];
-        let mut r = ProgressReader::new(Cursor::new(data.clone()), None, "compress", "x", 1, 1, 0, 0, Instant::now());
+        let mut r = ProgressReader::new(
+            Cursor::new(data.clone()),
+            None,
+            "compress",
+            "x",
+            1,
+            1,
+            0,
+            0,
+            Instant::now(),
+        );
         let mut got = Vec::new();
         r.read_to_end(&mut got).unwrap();
         assert_eq!(got, data);

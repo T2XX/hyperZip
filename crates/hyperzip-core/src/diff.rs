@@ -92,7 +92,12 @@ impl ArchiveDiffReport {
     pub fn patch_target_paths(&self) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|e| matches!(e.kind, DiffKind::Added | DiffKind::Modified | DiffKind::SizeChanged))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    DiffKind::Added | DiffKind::Modified | DiffKind::SizeChanged
+                )
+            })
             .map(|e| e.path.clone())
             .collect()
     }
@@ -291,13 +296,15 @@ pub fn build_incremental_patch(
     std::fs::create_dir_all(&stage)?;
 
     // Extract only the changed entries from `target` into the staging dir.
-    let mut extract_opts = ExtractOptions::default();
-    extract_opts.smart_extract = false;
-    extract_opts.overwrite = true;
-    extract_opts.password = diff_opts.target_password.clone();
-    extract_opts.use_password_vault = diff_opts.use_vault;
-    extract_opts.encoding = diff_opts.encoding;
-    extract_opts.selected_entries = patch_paths.clone();
+    let extract_opts = ExtractOptions {
+        smart_extract: false,
+        overwrite: true,
+        password: diff_opts.target_password.clone(),
+        use_password_vault: diff_opts.use_vault,
+        encoding: diff_opts.encoding,
+        selected_entries: patch_paths.clone(),
+        ..Default::default()
+    };
     crate::engine::HyperEngine::extract(target, &stage, &extract_opts, cancel, None)?;
 
     // Write the diff manifest at the staging root so the patch file is
@@ -314,11 +321,17 @@ pub fn build_incremental_patch(
     manifest.push_str(&format!("Identical (skip):{}\n", report.identical_count));
     manifest.push_str("\nEntries in this patch:\n");
     for e in &report.entries {
-        if matches!(e.kind, DiffKind::Added | DiffKind::Modified | DiffKind::SizeChanged) {
+        if matches!(
+            e.kind,
+            DiffKind::Added | DiffKind::Modified | DiffKind::SizeChanged
+        ) {
             manifest.push_str(&format!("  [{}] {}\n", e.kind.label(), e.path));
         }
     }
-    std::fs::write(stage.join("HYPERZIP_DIFF_MANIFEST.txt"), manifest.as_bytes())?;
+    std::fs::write(
+        stage.join("HYPERZIP_DIFF_MANIFEST.txt"),
+        manifest.as_bytes(),
+    )?;
 
     // Compress the staged dir into the user-requested output path.
     let inputs = vec![stage.clone()];

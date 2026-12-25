@@ -3,7 +3,7 @@ name = "hyperzip-core"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "HyperZip core compression, extraction, pipeline, recovery, encoding, and security engine"
 
 [dependencies]
@@ -18,6 +18,9 @@ bzip2.workspace = true
 lz4_flex.workspace = true
 brotli.workspace = true
 cab.workspace = true
+lzxd.workspace = true
+nsis-parser.workspace = true
+inno.workspace = true
 cfb.workspace = true
 ar.workspace = true
 delharc.workspace = true
@@ -43,9 +46,13 @@ zeroize.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
 rand.workspace = true
+sm3.workspace = true
+sm2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+md-5 = "0.11"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder"] }
 
 [[bench]]
 name = "engine_bench"

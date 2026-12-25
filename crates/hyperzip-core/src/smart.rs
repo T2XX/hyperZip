@@ -7,14 +7,12 @@ use std::path::{Path, PathBuf};
 /// Pre-compressed / high-entropy extensions that gain negligible compression and should use `Store`.
 const INCOMPRESSIBLE_EXTENSIONS: &[&str] = &[
     // Images
-    "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "jxl",
-    // Video
-    "mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv", "ts", "m2ts",
-    // Audio
+    "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "jxl", // Video
+    "mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv", "ts", "m2ts", // Audio
     "mp3", "aac", "ogg", "opus", "flac", "m4a", "wma",
     // Archives & Compressed containers
-    "zip", "7z", "rar", "gz", "tgz", "zst", "tzst", "xz", "txz", "bz2", "tbz2", "lz4", "cab",
-    "br", "lzh", "deb", "rpm", "apk", "ipa", "jar", "war", "dmg",
+    "zip", "7z", "rar", "gz", "tgz", "zst", "tzst", "xz", "txz", "bz2", "tbz2", "lz4", "cab", "br",
+    "lzh", "deb", "rpm", "apk", "ipa", "jar", "war", "dmg",
     // Documents & Fonts already deflate/brotli compressed
     "pdf", "docx", "xlsx", "pptx", "odt", "ods", "epub", "woff", "woff2",
 ];

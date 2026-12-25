@@ -35,17 +35,18 @@ impl VolumePreset {
         if lower == "fat32" {
             return Ok(Self::Fat32.bytes());
         }
-        let (num_part, mult) = if let Some(n) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
-            (n, 1024u64 * 1024 * 1024)
-        } else if let Some(n) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
-            (n, 1024u64 * 1024)
-        } else if let Some(n) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
-            (n, 1024u64)
-        } else if let Some(n) = lower.strip_suffix('b') {
-            (n, 1u64)
-        } else {
-            (lower.as_str(), 1u64)
-        };
+        let (num_part, mult) =
+            if let Some(n) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
+                (n, 1024u64 * 1024 * 1024)
+            } else if let Some(n) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
+                (n, 1024u64 * 1024)
+            } else if let Some(n) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
+                (n, 1024u64)
+            } else if let Some(n) = lower.strip_suffix('b') {
+                (n, 1u64)
+            } else {
+                (lower.as_str(), 1u64)
+            };
         let val: u64 = num_part.trim().parse().map_err(|_| {
             HyperError::InvalidArgument(format!("Invalid volume size specification: '{s}'"))
         })?;
@@ -60,7 +61,11 @@ impl VolumePreset {
 
 /// Split an archive file into numbered volumes (`archive.7z.001`, `archive.7z.002`, ...)
 /// using NTFS preallocation for optimal sequential NVMe throughput.
-pub fn split_file(source: &Path, volume_size: u64, remove_source: bool) -> HyperResult<Vec<PathBuf>> {
+pub fn split_file(
+    source: &Path,
+    volume_size: u64,
+    remove_source: bool,
+) -> HyperResult<Vec<PathBuf>> {
     if volume_size == 0 {
         return Err(HyperError::InvalidArgument(
             "Volume size must be > 0".into(),
@@ -506,7 +511,10 @@ mod tests {
 
         let err = discover_volumes_checked(&v1).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("missing split volume"), "unexpected err: {msg}");
+        assert!(
+            msg.contains("missing split volume"),
+            "unexpected err: {msg}"
+        );
         assert!(msg.contains("archive.7z.002"), "unexpected err: {msg}");
     }
 
@@ -534,7 +542,10 @@ mod tests {
 
         let err = discover_volumes_checked(&p1).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("missing split volume"), "unexpected err: {msg}");
+        assert!(
+            msg.contains("missing split volume"),
+            "unexpected err: {msg}"
+        );
         assert!(msg.contains("data.part2.rar"), "unexpected err: {msg}");
     }
 }

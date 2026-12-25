@@ -174,10 +174,7 @@ pub fn extract_rar(
     let mut total_bytes = 0u64;
     let mut skipped_corrupt = Vec::new();
 
-    while let Some(header) = open
-        .read_header()
-        .map_err(|e| map_rar_error(e, had_pwd))?
-    {
+    while let Some(header) = open.read_header().map_err(|e| map_rar_error(e, had_pwd))? {
         cancel.check()?;
         let name = header.entry().filename.to_string_lossy().replace('\\', "/");
         let trimmed = name.trim_matches('/');
@@ -185,9 +182,7 @@ pub fn extract_rar(
         let size = header.entry().unpacked_size;
 
         if trimmed.is_empty() || (!selected_set.is_empty() && !selected_set.contains(trimmed)) {
-            open = header
-                .skip()
-                .map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
             continue;
         }
 
@@ -197,17 +192,13 @@ pub fn extract_rar(
         if is_dir {
             std::fs::create_dir_all(&out_path)?;
             extracted_dirs += 1;
-            open = header
-                .skip()
-                .map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
             continue;
         }
 
         let Some(out_path) = policy.resolve(&out_path) else {
             skipped_existing += 1;
-            open = header
-                .skip()
-                .map_err(|e| map_rar_error(e, had_pwd))?;
+            open = header.skip().map_err(|e| map_rar_error(e, had_pwd))?;
             continue;
         };
         if let Some(parent) = out_path.parent() {
@@ -217,7 +208,9 @@ pub fn extract_rar(
         // Stream directly to disk inside libunrar to avoid loading giant solid RAR5 entries into RAM
         match header.extract_to(&out_path) {
             Ok(next) => {
-                let actual_written = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(size);
+                let actual_written = std::fs::metadata(&out_path)
+                    .map(|m| m.len())
+                    .unwrap_or(size);
                 guard.record_written_bytes(&name, actual_written, actual_written, 0)?;
                 extracted_files += 1;
                 total_bytes += actual_written;
@@ -225,7 +218,10 @@ pub fn extract_rar(
             }
             Err(e) => {
                 let mapped = map_rar_error(e, had_pwd);
-                if matches!(mapped, HyperError::PasswordRequired | HyperError::WrongPassword) {
+                if matches!(
+                    mapped,
+                    HyperError::PasswordRequired | HyperError::WrongPassword
+                ) {
                     return Err(mapped);
                 }
                 if opts.fault_policy == FaultPolicy::Strict {
@@ -413,14 +409,20 @@ pub fn read_cab_entry_bytes(
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
     let f = File::open(path)?;
-    let mut cabinet = cab::Cabinet::new(f)
-        .map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
+    let mut cabinet =
+        cab::Cabinet::new(f).map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
     let matched_name = cabinet
         .folder_entries()
-        .flat_map(|fl| fl.file_entries().map(|fe| fe.name().to_string()).collect::<Vec<_>>())
+        .flat_map(|fl| {
+            fl.file_entries()
+                .map(|fe| fe.name().to_string())
+                .collect::<Vec<_>>()
+        })
         .find(|n| n.replace('\\', "/").trim_matches('/') == target)
-        .ok_or_else(|| HyperError::InvalidArgument(format!("CAB entry '{entry_path}' not found")))?;
+        .ok_or_else(|| {
+            HyperError::InvalidArgument(format!("CAB entry '{entry_path}' not found"))
+        })?;
     let reader = cabinet
         .read_file(&matched_name)
         .map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
@@ -445,7 +447,11 @@ pub fn list_lzh(
 
     loop {
         let header = lha.header();
-        let raw_path = header.parse_pathname().to_string_lossy().as_bytes().to_vec();
+        let raw_path = header
+            .parse_pathname()
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec();
         let decoded = decode_filename(&raw_path, encoding, None);
         let is_dir = header.is_directory();
         let size = header.original_size;
@@ -521,7 +527,11 @@ pub fn extract_lzh(
     loop {
         cancel.check()?;
         let header = lha.header();
-        let raw_name = header.parse_pathname().to_string_lossy().as_bytes().to_vec();
+        let raw_name = header
+            .parse_pathname()
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec();
         let name = decode_filename(&raw_name, opts.encoding, None);
         let is_dir = header.is_directory();
         let size = header.original_size;
@@ -580,10 +590,15 @@ pub fn read_lzh_entry_bytes(
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
-    let mut lha = delharc::parse_file(path)
-        .map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
+    let mut lha =
+        delharc::parse_file(path).map_err(|e| HyperError::CorruptedArchive(e.to_string()))?;
     loop {
-        let raw_name = lha.header().parse_pathname().to_string_lossy().as_bytes().to_vec();
+        let raw_name = lha
+            .header()
+            .parse_pathname()
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec();
         let name = decode_filename(&raw_name, encoding, None);
         if name.trim_matches('/') == target {
             let mut buf = Vec::new();
@@ -617,9 +632,12 @@ pub fn list_ar_or_deb(
     let mut idx = 0usize;
 
     while let Some(entry_res) = archive.next_entry() {
-        let entry = entry_res.map_err(|e| HyperError::CorruptedArchive(format!("AR error: {e}")))?;
+        let entry =
+            entry_res.map_err(|e| HyperError::CorruptedArchive(format!("AR error: {e}")))?;
         let raw_id = entry.header().identifier().to_vec();
-        let name = String::from_utf8_lossy(&raw_id).trim_end_matches('/').to_string();
+        let name = String::from_utf8_lossy(&raw_id)
+            .trim_end_matches('/')
+            .to_string();
         let size = entry.header().size();
         total_uncompressed = total_uncompressed.saturating_add(size);
 
@@ -873,7 +891,12 @@ pub fn list_cpio(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
     let f = File::open(path)?;
     let items = parse_cpio_stream(BufReader::new(f), false)?;
-    Ok(cpio_items_to_listing(path, ArchiveFormat::Cpio, archive_size, items))
+    Ok(cpio_items_to_listing(
+        path,
+        ArchiveFormat::Cpio,
+        archive_size,
+        items,
+    ))
 }
 
 fn cpio_items_to_listing(
@@ -964,7 +987,12 @@ pub fn extract_cpio_from_reader<R: Read>(
                 skipped_existing += 1;
                 continue;
             };
-            guard.record_written_bytes(&norm, it.data.len() as u64, it.data.len() as u64, it.size)?;
+            guard.record_written_bytes(
+                &norm,
+                it.data.len() as u64,
+                it.data.len() as u64,
+                it.size,
+            )?;
             let mut out =
                 hyperzip_win::fs_io::create_preallocated_file(&out_path, it.data.len() as u64)?;
             out.write_all(&it.data)?;
@@ -1074,7 +1102,12 @@ pub fn list_rpm(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
     let stream = open_rpm_cpio_payload(path)?;
     let items = parse_cpio_stream(stream, false)?;
-    Ok(cpio_items_to_listing(path, ArchiveFormat::Rpm, archive_size, items))
+    Ok(cpio_items_to_listing(
+        path,
+        ArchiveFormat::Rpm,
+        archive_size,
+        items,
+    ))
 }
 
 pub fn extract_rpm(
@@ -1127,6 +1160,7 @@ pub fn test_readonly_archive(
         format,
         ok: alerts.is_empty(),
         checked_entries: entries.len(),
+        skipped_entries: 0,
         corrupted_entries: Vec::new(),
         security_alerts: alerts,
         elapsed_ms: start.elapsed().as_millis() as u64,

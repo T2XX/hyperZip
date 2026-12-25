@@ -123,11 +123,7 @@ pub fn generate_m3_scheme(seed: Rgb, dark: bool) -> M3ColorScheme {
 
     if dark {
         let primary = hsl_to_rgb(h, s.clamp(0.45, 0.85), 0.72);
-        let on_primary = pick_on_color(
-            primary,
-            Rgb(0xff, 0xff, 0xff),
-            Rgb(0x10, 0x14, 0x18),
-        );
+        let on_primary = pick_on_color(primary, Rgb(0xff, 0xff, 0xff), Rgb(0x10, 0x14, 0x18));
         let sn = (s * 0.08).min(0.07);
         M3ColorScheme {
             dark: true,
@@ -152,11 +148,7 @@ pub fn generate_m3_scheme(seed: Rgb, dark: bool) -> M3ColorScheme {
         }
     } else {
         let primary = hsl_to_rgb(h, s.clamp(0.45, 0.85), 0.42);
-        let on_primary = pick_on_color(
-            primary,
-            Rgb(0xff, 0xff, 0xff),
-            Rgb(0x1a, 0x1a, 0x1a),
-        );
+        let on_primary = pick_on_color(primary, Rgb(0xff, 0xff, 0xff), Rgb(0x1a, 0x1a, 0x1a));
         let sn = (s * 0.08).min(0.06);
         M3ColorScheme {
             dark: false,
@@ -209,11 +201,7 @@ mod tests {
                 "light contrast {lc:.2} < 4.5 for seed {:?}",
                 seed
             );
-            assert!(
-                dc >= 4.5,
-                "dark contrast {dc:.2} < 4.5 for seed {:?}",
-                seed
-            );
+            assert!(dc >= 4.5, "dark contrast {dc:.2} < 4.5 for seed {:?}", seed);
         }
     }
 

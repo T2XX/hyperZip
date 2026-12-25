@@ -61,7 +61,7 @@ pub enum HyperError {
 
 impl From<walkdir::Error> for HyperError {
     fn from(e: walkdir::Error) -> Self {
-        HyperError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        HyperError::Io(std::io::Error::other(e.to_string()))
     }
 }
 

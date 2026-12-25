@@ -39,8 +39,14 @@ fn bench_parallel_zip_extract(c: &mut Criterion) {
     c.bench_function("zip_parallel_mmap_extract_300_files", |b| {
         b.iter(|| {
             let out = tempfile::tempdir().unwrap();
-            HyperEngine::extract(&zip_path, out.path(), &ExtractOptions::default(), &cancel, None)
-                .unwrap()
+            HyperEngine::extract(
+                &zip_path,
+                out.path(),
+                &ExtractOptions::default(),
+                &cancel,
+                None,
+            )
+            .unwrap()
         })
     });
 }

@@ -28,20 +28,37 @@ struct IsoRecord {
     size: u32,
 }
 
+struct IsoScanCtx<'a> {
+    file_len: u64,
+    is_joliet: bool,
+    visited: &'a mut HashSet<u32>,
+    out: &'a mut Vec<IsoRecord>,
+}
+
 fn parse_iso_directory<R: Read + Seek>(
     reader: &mut R,
     lba: u32,
     data_len: u32,
     prefix: &str,
-    is_joliet: bool,
-    out: &mut Vec<IsoRecord>,
+    ctx: &mut IsoScanCtx<'_>,
     depth: usize,
 ) -> HyperResult<()> {
     if depth > 32 || data_len == 0 || data_len > 32 * 1024 * 1024 {
         return Ok(());
     }
-    reader.seek(SeekFrom::Start(lba as u64 * ISO_SECTOR_SIZE))?;
-    let mut buf = vec![0u8; data_len as usize];
+    if !ctx.visited.insert(lba) {
+        return Ok(());
+    }
+    let offset = (lba as u64).saturating_mul(ISO_SECTOR_SIZE);
+    if offset >= ctx.file_len {
+        return Ok(());
+    }
+    let max_read = (ctx.file_len - offset).min(data_len as u64) as usize;
+    if max_read < 34 {
+        return Ok(());
+    }
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; max_read];
     reader.read_exact(&mut buf)?;
 
     let mut pos = 0usize;
@@ -72,15 +89,18 @@ fn parse_iso_directory<R: Read + Seek>(
             let id_bytes = &rec[33..33 + id_len];
             // Skip "." (0x00) and ".." (0x01)
             if !(id_len == 1 && (id_bytes[0] == 0x00 || id_bytes[0] == 0x01)) {
-                let raw_name = if is_joliet && id_bytes.len() >= 2 && id_bytes.len() % 2 == 0 {
-                    let u16s: Vec<u16> = id_bytes
-                        .chunks_exact(2)
-                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                        .collect();
-                    String::from_utf16_lossy(&u16s)
-                } else {
-                    String::from_utf8_lossy(id_bytes).to_string()
-                };
+                let raw_name =
+                    if ctx.is_joliet && id_bytes.len() >= 2 && id_bytes.len().is_multiple_of(2) {
+                        let u16s: Vec<u16> = id_bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        String::from_utf16_lossy(&u16s)
+                    } else {
+                        String::from_utf8_lossy(id_bytes).to_string()
+                    };
                 // Strip ISO `;1` version suffix
                 let clean = raw_name
                     .split(';')
@@ -95,7 +115,7 @@ fn parse_iso_directory<R: Read + Seek>(
                     } else {
                         format!("{prefix}/{clean}")
                     };
-                    out.push(IsoRecord {
+                    ctx.out.push(IsoRecord {
                         path: full_path.clone(),
                         is_dir,
                         extent_lba: ext_lba,
@@ -111,7 +131,7 @@ fn parse_iso_directory<R: Read + Seek>(
     }
 
     for (sub_path, sub_lba, sub_len) in subdirs {
-        parse_iso_directory(reader, sub_lba, sub_len, &sub_path, is_joliet, out, depth + 1)?;
+        parse_iso_directory(reader, sub_lba, sub_len, &sub_path, ctx, depth + 1)?;
     }
 
     Ok(())
@@ -170,7 +190,14 @@ fn parse_iso_records(path: &Path) -> HyperResult<Vec<IsoRecord>> {
     };
 
     let mut records = Vec::new();
-    parse_iso_directory(&mut f, root_lba, root_len, "", is_joliet, &mut records, 0)?;
+    let mut visited = HashSet::new();
+    let mut ctx = IsoScanCtx {
+        file_len,
+        is_joliet,
+        visited: &mut visited,
+        out: &mut records,
+    };
+    parse_iso_directory(&mut f, root_lba, root_len, "", &mut ctx, 0)?;
     Ok(records)
 }
 
@@ -364,241 +391,9 @@ pub fn read_iso_entry_bytes(
     )))
 }
 
-// ================================ WIM (Windows Imaging Format) ================================
+// ================================ WIM / ESD / SWM (delegated to formats::wim) ================================
 
-struct WimResource {
-    name: String,
-    offset: u64,
-    size: u64,
-    original_size: u64,
-    flags: u8,
-}
-
-fn parse_wim_resources(path: &Path) -> HyperResult<(u32, Vec<WimResource>)> {
-    let mut f = File::open(path)?;
-    let file_len = f.metadata()?.len();
-    if file_len < 208 {
-        return Err(HyperError::CorruptedArchive(
-            "File too small to be a valid WIM image".into(),
-        ));
-    }
-    let mut hdr = [0u8; 208];
-    f.read_exact(&mut hdr)?;
-    if &hdr[0..8] != b"MSWIM\0\0\0" {
-        return Err(HyperError::CorruptedArchive(
-            "Invalid WIM signature (expected MSWIM)".into(),
-        ));
-    }
-
-    let image_count = u32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]);
-    // OffsetTable reshdr_disk_short starts at byte 48 (24 bytes):
-    // [0..7] size+flags (56-bit size + 8-bit flags), [8..16] offset, [16..24] original_size
-    let xml_size = u64::from_le_bytes([
-        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], 0,
-    ]);
-    let xml_offset = u64::from_le_bytes([
-        hdr[80], hdr[81], hdr[82], hdr[83], hdr[84], hdr[85], hdr[86], hdr[87],
-    ]);
-
-    let lut_size = u64::from_le_bytes([
-        hdr[48], hdr[49], hdr[50], hdr[51], hdr[52], hdr[53], hdr[54], 0,
-    ]);
-    let lut_offset = u64::from_le_bytes([
-        hdr[56], hdr[57], hdr[58], hdr[59], hdr[60], hdr[61], hdr[62], hdr[63],
-    ]);
-
-    let mut resources = Vec::new();
-    if xml_size > 0 && xml_offset + xml_size <= file_len {
-        resources.push(WimResource {
-            name: "[WIM]/manifest.xml".to_string(),
-            offset: xml_offset,
-            size: xml_size,
-            original_size: xml_size,
-            flags: 0,
-        });
-    }
-
-    // Each WIM lookup table entry is 50 bytes
-    if lut_size >= 50 && lut_offset + lut_size <= file_len {
-        f.seek(SeekFrom::Start(lut_offset))?;
-        let count = (lut_size / 50).min(100_000) as usize;
-        let mut entry_buf = [0u8; 50];
-        for i in 0..count {
-            if f.read_exact(&mut entry_buf).is_err() {
-                break;
-            }
-            let r_size = u64::from_le_bytes([
-                entry_buf[0],
-                entry_buf[1],
-                entry_buf[2],
-                entry_buf[3],
-                entry_buf[4],
-                entry_buf[5],
-                entry_buf[6],
-                0,
-            ]);
-            let r_flags = entry_buf[7];
-            let r_offset = u64::from_le_bytes([
-                entry_buf[8],
-                entry_buf[9],
-                entry_buf[10],
-                entry_buf[11],
-                entry_buf[12],
-                entry_buf[13],
-                entry_buf[14],
-                entry_buf[15],
-            ]);
-            let r_orig = u64::from_le_bytes([
-                entry_buf[16],
-                entry_buf[17],
-                entry_buf[18],
-                entry_buf[19],
-                entry_buf[20],
-                entry_buf[21],
-                entry_buf[22],
-                entry_buf[23],
-            ]);
-            let hash_hex = hex::encode(&entry_buf[30..50]);
-            let kind = if (r_flags & 0x02) != 0 {
-                "metadata"
-            } else {
-                "resource"
-            };
-            resources.push(WimResource {
-                name: format!("images/{kind}_{i:04}_{}.bin", &hash_hex[..8]),
-                offset: r_offset,
-                size: r_size,
-                original_size: r_orig,
-                flags: r_flags,
-            });
-        }
-    }
-
-    Ok((image_count, resources))
-}
-
-pub fn list_wim(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
-    let archive_size = std::fs::metadata(path)?.len();
-    let (image_count, resources) = parse_wim_resources(path)?;
-    let mut total_uncompressed = 0u64;
-
-    let entries: Vec<ArchiveEntry> = resources
-        .into_iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            total_uncompressed = total_uncompressed.saturating_add(r.original_size);
-            ArchiveEntry {
-                index: idx,
-                path: r.name.clone(),
-                raw_name: r.name.into_bytes(),
-                is_dir: false,
-                is_symlink: false,
-                symlink_target: None,
-                size: r.original_size,
-                compressed_size: r.size,
-                modified: None,
-                crc32: None,
-                encrypted: false,
-                method: if (r.flags & 0x04) != 0 {
-                    "WIM-Compressed".to_string()
-                } else {
-                    "WIM-Raw".to_string()
-                },
-                comment: None,
-            }
-        })
-        .collect();
-
-    let info = ArchiveInfo {
-        path: path.to_path_buf(),
-        format: ArchiveFormat::Wim,
-        archive_size,
-        entry_count: entries.len(),
-        total_uncompressed,
-        total_compressed: archive_size,
-        has_encrypted_entries: false,
-        comment: Some(format!("WIM container with {image_count} image(s)")),
-        detected_encoding: "UTF-16LE (WIM)".to_string(),
-        is_split: false,
-        volume_count: 1,
-        has_recovery_record: crate::par2::has_par2_set(path),
-    };
-    Ok((info, entries))
-}
-
-pub fn extract_wim(
-    path: &Path,
-    dest_root: &Path,
-    opts: &ExtractOptions,
-    cancel: &CancelToken,
-) -> HyperResult<ExtractReport> {
-    let start = Instant::now();
-    std::fs::create_dir_all(dest_root)?;
-    let (_, resources) = parse_wim_resources(path)?;
-    let selected_set: HashSet<String> = opts
-        .selected_entries
-        .iter()
-        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
-        .collect();
-    let mut f = File::open(path)?;
-    let policy = OverwritePolicy::from_options(opts);
-    let mut extracted_files = 0usize;
-    let mut skipped_existing = 0usize;
-    let mut total_bytes = 0u64;
-
-    for r in resources {
-        cancel.check()?;
-        if !selected_set.is_empty() && !selected_set.contains(r.name.trim_matches('/')) {
-            continue;
-        }
-        let desired = sanitize_archive_path(&r.name, dest_root, &opts.security)?;
-        let Some(out_path) = policy.resolve(&desired) else {
-            skipped_existing += 1;
-            continue;
-        };
-        f.seek(SeekFrom::Start(r.offset))?;
-        let mut data = vec![0u8; r.size.min(64 * 1024 * 1024) as usize];
-        f.read_exact(&mut data)?;
-        let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, data.len() as u64)?;
-        out.write_all(&data)?;
-        extracted_files += 1;
-        total_bytes += data.len() as u64;
-    }
-
-    Ok(ExtractReport {
-        output_dir: dest_root.to_path_buf(),
-        extracted_files,
-        extracted_dirs: 0,
-        total_bytes,
-        skipped_corrupt: Vec::new(),
-        warnings: Vec::new(),
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        smart_subfolder_created: false,
-        skipped_existing,
-    })
-}
-
-pub fn read_wim_entry_bytes(
-    path: &Path,
-    entry_path: &str,
-    max_bytes: usize,
-) -> HyperResult<Vec<u8>> {
-    let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
-    let (_, resources) = parse_wim_resources(path)?;
-    for r in resources {
-        if r.name.trim_matches('/') == target {
-            let mut f = File::open(path)?;
-            f.seek(SeekFrom::Start(r.offset))?;
-            let to_read = (r.size as usize).min(max_bytes);
-            let mut buf = vec![0u8; to_read];
-            f.read_exact(&mut buf)?;
-            return Ok(buf);
-        }
-    }
-    Err(HyperError::InvalidArgument(format!(
-        "WIM entry '{entry_path}' not found"
-    )))
-}
+pub use super::wim::{extract_wim, list_wim, read_wim_entry_bytes};
 
 // ================================ DMG (Apple UDIF `koly` Trailer) ================================
 
@@ -626,10 +421,18 @@ fn parse_dmg_sections(path: &Path) -> HyperResult<Vec<DmgSection>> {
         ));
     }
 
-    let data_fork_offset = u64::from_be_bytes(koly[24..32].try_into().unwrap());
-    let data_fork_length = u64::from_be_bytes(koly[32..40].try_into().unwrap());
-    let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap());
-    let xml_length = u64::from_be_bytes(koly[224..232].try_into().unwrap());
+    let read_u64_be = |buf: &[u8], off: usize| -> HyperResult<u64> {
+        let bytes: [u8; 8] = buf
+            .get(off..off + 8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| HyperError::CorruptedArchive("Truncated DMG header field".into()))?;
+        Ok(u64::from_be_bytes(bytes))
+    };
+
+    let data_fork_offset = read_u64_be(&koly, 24)?;
+    let data_fork_length = read_u64_be(&koly, 32)?;
+    let xml_offset = read_u64_be(&koly, 216)?;
+    let xml_length = read_u64_be(&koly, 224)?;
 
     let mut sections = Vec::new();
     if xml_length > 0 && xml_offset + xml_length <= file_len {
@@ -780,9 +583,20 @@ fn inspect_mbr_partitions(sector0: &[u8]) -> Vec<VhdVirtualEntry> {
             if ptype == 0 {
                 continue;
             }
-            let lba_start = u32::from_le_bytes(sector0[off + 8..off + 12].try_into().unwrap()) as u64;
-            let num_sectors =
-                u32::from_le_bytes(sector0[off + 12..off + 16].try_into().unwrap()) as u64;
+            let Some(lba_bytes) = sector0
+                .get(off + 8..off + 12)
+                .and_then(|s| s.try_into().ok())
+            else {
+                continue;
+            };
+            let Some(num_bytes) = sector0
+                .get(off + 12..off + 16)
+                .and_then(|s| s.try_into().ok())
+            else {
+                continue;
+            };
+            let lba_start = u32::from_le_bytes(lba_bytes) as u64;
+            let num_sectors = u32::from_le_bytes(num_bytes) as u64;
             let fs_label = match ptype {
                 0x07 => "NTFS/exFAT",
                 0x0B | 0x0C => "FAT32",
@@ -801,7 +615,10 @@ fn inspect_mbr_partitions(sector0: &[u8]) -> Vec<VhdVirtualEntry> {
     parts
 }
 
-fn parse_vhd_or_vhdx(path: &Path, format: ArchiveFormat) -> HyperResult<(String, Vec<VhdVirtualEntry>)> {
+fn parse_vhd_or_vhdx(
+    path: &Path,
+    format: ArchiveFormat,
+) -> HyperResult<(String, Vec<VhdVirtualEntry>)> {
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
 
@@ -849,8 +666,18 @@ fn parse_vhd_or_vhdx(path: &Path, format: ArchiveFormat) -> HyperResult<(String,
             "Invalid VHD footer signature (expected 'conectix')".into(),
         ));
     }
-    let disk_size = u64::from_be_bytes(footer[48..56].try_into().unwrap());
-    let disk_type = u32::from_be_bytes(footer[60..64].try_into().unwrap());
+    let disk_size = u64::from_be_bytes(
+        footer
+            .get(48..56)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| HyperError::CorruptedArchive("Truncated VHD disk size".into()))?,
+    );
+    let disk_type = u32::from_be_bytes(
+        footer
+            .get(60..64)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| HyperError::CorruptedArchive("Truncated VHD disk type".into()))?,
+    );
     let type_name = match disk_type {
         2 => "Fixed VHD",
         3 => "Dynamic VHD",
@@ -1042,6 +869,7 @@ pub fn test_readonly_image(
         format,
         ok: alerts.is_empty(),
         checked_entries: entries.len(),
+        skipped_entries: 0,
         corrupted_entries: Vec::new(),
         security_alerts: alerts,
         elapsed_ms: start.elapsed().as_millis() as u64,

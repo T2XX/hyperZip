@@ -1,10 +1,14 @@
 //! Comprehensive end-to-end test suite verifying every requirement of HyperZip PRD.
 
-use hyperzip_core::encoding::{decode_filename, detect_filenames_encoding, redecode_entries, EncodingChoice};
+use hyperzip_core::encoding::{
+    decode_filename, detect_filenames_encoding, redecode_entries, EncodingChoice,
+};
 use hyperzip_core::formats::resolve_smart_extract_dir;
 use hyperzip_core::hash::{self, HashAlgorithm};
 use hyperzip_core::par2;
-use hyperzip_core::security::{sanitize_archive_path, validate_symlink_target, SecurityPolicy, ZipBombGuard};
+use hyperzip_core::security::{
+    sanitize_archive_path, validate_symlink_target, SecurityPolicy, ZipBombGuard,
+};
 use hyperzip_core::smart::{cluster_files_for_solid, should_smart_store, InputFile};
 use hyperzip_core::split;
 use hyperzip_core::types::{
@@ -32,7 +36,11 @@ fn create_sample_tree(root: &Path) -> PathBuf {
         "# HyperZip\n\nFast native Rust archiver.\n".repeat(30),
     )
     .unwrap();
-    std::fs::write(dir.join("config.json"), r#"{"engine":"hyperzip","version":2}"#).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"engine":"hyperzip","version":2}"#,
+    )
+    .unwrap();
     dir
 }
 
@@ -60,7 +68,8 @@ fn test_zip_full_rw_parallel_aes_modify_and_comments() {
         comment: Some("HyperZip Comment".to_string()),
         ..Default::default()
     };
-    let rep = HyperEngine::compress(&zip_path, &[src.clone()], &opts, &cancel, None).unwrap();
+    let rep =
+        HyperEngine::compress(&zip_path, std::slice::from_ref(&src), &opts, &cancel, None).unwrap();
     assert_eq!(rep.format, ArchiveFormat::Zip);
     assert!(rep.archive_bytes > 0);
 
@@ -81,10 +90,12 @@ fn test_zip_full_rw_parallel_aes_modify_and_comments() {
         None,
         false,
         &cancel,
+        None,
     )
     .unwrap();
 
-    let (info2, entries2) = HyperEngine::list(&zip_path, EncodingChoice::Auto, None, false).unwrap();
+    let (info2, entries2) =
+        HyperEngine::list(&zip_path, EncodingChoice::Auto, None, false).unwrap();
     assert_eq!(info2.comment.as_deref(), Some("Updated Comment"));
     assert!(entries2.iter().any(|e| e.path.ends_with("added.txt")));
     assert!(!entries2.iter().any(|e| e.path.ends_with("config.json")));
@@ -166,7 +177,9 @@ fn test_7z_full_rw_aes256_encrypted_headers_and_codecs() {
             encrypt_headers: true,
             ..Default::default()
         };
-        let rep = HyperEngine::compress(&arc_path, &[src.clone()], &opts, &cancel, None).unwrap();
+        let rep =
+            HyperEngine::compress(&arc_path, std::slice::from_ref(&src), &opts, &cancel, None)
+                .unwrap();
         assert_eq!(rep.format, ArchiveFormat::SevenZ);
         assert!(rep.archive_bytes > 0);
 
@@ -210,7 +223,7 @@ fn test_compound_streaming_tar_and_single_streams() {
         let arc = tmp.path().join(format!("stream.{ext}"));
         let rep = HyperEngine::compress(
             &arc,
-            &[src.clone()],
+            std::slice::from_ref(&src),
             &CompressOptions {
                 preset: CompressionPreset::Fast,
                 ..Default::default()
@@ -241,15 +254,21 @@ fn test_compound_streaming_tar_and_single_streams() {
         let out_arc = tmp.path().join(format!("hello.txt.{ext}"));
         HyperEngine::compress(
             &out_arc,
-            &[single_in.clone()],
+            std::slice::from_ref(&single_in),
             &CompressOptions::default(),
             &cancel,
             None,
         )
         .unwrap();
         let out_dir = tmp.path().join(format!("single_out_{ext}"));
-        HyperEngine::extract(&out_arc, &out_dir, &ExtractOptions::default(), &cancel, None)
-            .unwrap();
+        HyperEngine::extract(
+            &out_arc,
+            &out_dir,
+            &ExtractOptions::default(),
+            &cancel,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(out_dir.join("hello.txt")).unwrap(),
             "HyperZip single stream test!"
@@ -343,10 +362,16 @@ fn test_smart_store_and_solid_clustering() {
     assert!(should_smart_store(Path::new("video.mp4"), None));
     assert!(should_smart_store(Path::new("photo.jpg"), None));
     assert!(should_smart_store(Path::new("doc.pdf"), None));
-    assert!(!should_smart_store(Path::new("main.rs"), Some(b"fn main() { println!(\"hello\"); }")));
+    assert!(!should_smart_store(
+        Path::new("main.rs"),
+        Some(b"fn main() { println!(\"hello\"); }")
+    ));
     // PNG magic bytes detected even with wrong extension
     let png_magic = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
-    assert!(should_smart_store(Path::new("mystery.dat"), Some(&png_magic)));
+    assert!(should_smart_store(
+        Path::new("mystery.dat"),
+        Some(&png_magic)
+    ));
 
     let mut files = vec![
         InputFile {
@@ -464,8 +489,14 @@ fn test_split_volumes_and_multivolume_transparent_extract() {
     assert_eq!(entries.len(), 1);
 
     let out_dir = tmp.path().join("out_split");
-    let ext = HyperEngine::extract(first_vol, &out_dir, &ExtractOptions::default(), &cancel, None)
-        .unwrap();
+    let ext = HyperEngine::extract(
+        first_vol,
+        &out_dir,
+        &ExtractOptions::default(),
+        &cancel,
+        None,
+    )
+    .unwrap();
     assert_eq!(ext.extracted_files, 1);
 
     // Also test explicit join_volumes
@@ -576,7 +607,13 @@ fn test_hash_manifest_export_and_verify() {
     std::fs::write(&f1, b"HyperZip BLAKE3 & SHA-256 verification test").unwrap();
 
     let manifest = tmp.path().join("checksums.sha256");
-    let hashes = hash::export_manifest(&[f1.clone()], HashAlgorithm::Sha256, &manifest, None).unwrap();
+    let hashes = hash::export_manifest(
+        std::slice::from_ref(&f1),
+        HashAlgorithm::Sha256,
+        &manifest,
+        None,
+    )
+    .unwrap();
     assert_eq!(hashes.len(), 1);
     assert_eq!(hashes[0].sha256.len(), 64);
     assert_eq!(hashes[0].blake3.len(), 64);
@@ -634,9 +671,15 @@ fn test_readonly_formats_ar_cpio_wim_dmg_vhd_vhdx() {
     let (_, ar_entries) = HyperEngine::list(&ar_path, EncodingChoice::Auto, None, false).unwrap();
     assert_eq!(ar_entries.len(), 1);
     assert_eq!(ar_entries[0].path, "hello.txt");
-    let ar_bytes =
-        HyperEngine::read_entry_bytes(&ar_path, &ar_entries[0], EncodingChoice::Auto, None, false, 1024)
-            .unwrap();
+    let ar_bytes = HyperEngine::read_entry_bytes(
+        &ar_path,
+        &ar_entries[0],
+        EncodingChoice::Auto,
+        None,
+        false,
+        1024,
+    )
+    .unwrap();
     assert_eq!(ar_bytes, b"hello from unix ar");
 
     // 2. CPIO SVR4 newc archive
@@ -644,7 +687,8 @@ fn test_readonly_formats_ar_cpio_wim_dmg_vhd_vhdx() {
     {
         let payload = b"hello cpio";
         let name = b"note.txt\0";
-        let hdr = format!(
+        let hdr =
+            format!(
             "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
             1u32, 0o100644u32, 0, 0, 1, 0, payload.len(), 0, 0, 0, 0, name.len(), 0
         );
@@ -659,7 +703,8 @@ fn test_readonly_formats_ar_cpio_wim_dmg_vhd_vhdx() {
         }
         // Trailer
         let tr_name = b"TRAILER!!!\0";
-        let tr = format!(
+        let tr =
+            format!(
             "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
             0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, tr_name.len(), 0
         );
@@ -675,8 +720,18 @@ fn test_readonly_formats_ar_cpio_wim_dmg_vhd_vhdx() {
     assert_eq!(cpio_entries.len(), 1);
     assert_eq!(cpio_entries[0].path, "note.txt");
     let cpio_out = tmp.path().join("cpio_out");
-    HyperEngine::extract(&cpio_path, &cpio_out, &ExtractOptions::default(), &cancel, None).unwrap();
-    assert_eq!(std::fs::read_to_string(cpio_out.join("note.txt")).unwrap(), "hello cpio");
+    HyperEngine::extract(
+        &cpio_path,
+        &cpio_out,
+        &ExtractOptions::default(),
+        &cancel,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(cpio_out.join("note.txt")).unwrap(),
+        "hello cpio"
+    );
 
     // 3. Synthetic VHD image (`conectix` footer)
     let vhd_path = tmp.path().join("disk.vhd");
@@ -721,9 +776,15 @@ fn test_readonly_formats_ar_cpio_wim_dmg_vhd_vhdx() {
         HyperEngine::list(&dmg_path, EncodingChoice::Auto, None, false).unwrap();
     assert_eq!(dmg_info.format, ArchiveFormat::Dmg);
     assert_eq!(dmg_entries.len(), 1);
-    let xml_bytes =
-        HyperEngine::read_entry_bytes(&dmg_path, &dmg_entries[0], EncodingChoice::Auto, None, false, 1024)
-            .unwrap();
+    let xml_bytes = HyperEngine::read_entry_bytes(
+        &dmg_path,
+        &dmg_entries[0],
+        EncodingChoice::Auto,
+        None,
+        false,
+        1024,
+    )
+    .unwrap();
     let _ = xml_bytes.as_slice().read(&mut [0u8; 1]);
     assert!(String::from_utf8_lossy(&xml_bytes).contains("HyperZip"));
 }

@@ -2,10 +2,15 @@
 
 use crate::encoding::EncodingChoice;
 use crate::security::SecurityPolicy;
-use crate::types::{CompressionPreset, OverwritePolicy};
+use crate::types::{
+    ArchiveFormat, CodecChoice, CompressOptions, CompressionPreset, OverwritePolicy,
+};
 use hyperzip_win::cpu::CoreMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FORCE_PORTABLE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -150,6 +155,72 @@ impl Default for BuiltinShellItemOverride {
     }
 }
 
+/// A reusable compression configuration template shared by GUI and CLI (`hyperzip.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompressTemplate {
+    pub name: String,
+    pub format: ArchiveFormat,
+    #[serde(default)]
+    pub preset: CompressionPreset,
+    #[serde(default)]
+    pub codec: CodecChoice,
+    #[serde(default)]
+    pub level: Option<i32>,
+    #[serde(default)]
+    pub split_volume_size: Option<u64>,
+    #[serde(default = "default_true")]
+    pub smart_store: bool,
+    #[serde(default = "default_true")]
+    pub solid_type_cluster: bool,
+    #[serde(default)]
+    pub encrypt_headers: bool,
+    #[serde(default)]
+    pub privacy_mode: bool,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub respect_gitignore: bool,
+}
+
+impl CompressTemplate {
+    /// Apply this template's settings onto a `CompressOptions` value.
+    pub fn apply_to_options(&self, opts: &mut CompressOptions) {
+        opts.format = Some(self.format);
+        opts.preset = self.preset;
+        opts.codec = self.codec;
+        opts.level = self.level;
+        opts.split_volume_size = self.split_volume_size;
+        opts.smart_store = self.smart_store;
+        opts.solid_type_cluster = self.solid_type_cluster;
+        opts.encrypt_headers = self.encrypt_headers;
+        opts.privacy_mode = self.privacy_mode;
+        opts.exclude_patterns = self.exclude_patterns.clone();
+        opts.respect_gitignore = self.respect_gitignore;
+    }
+
+    /// Build a named template from existing `CompressOptions`.
+    pub fn from_options(
+        name: impl Into<String>,
+        format: ArchiveFormat,
+        opts: &CompressOptions,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            format,
+            preset: opts.preset,
+            codec: opts.codec,
+            level: opts.level,
+            split_volume_size: opts.split_volume_size,
+            smart_store: opts.smart_store,
+            solid_type_cluster: opts.solid_type_cluster,
+            encrypt_headers: opts.encrypt_headers,
+            privacy_mode: opts.privacy_mode,
+            exclude_patterns: opts.exclude_patterns.clone(),
+            respect_gitignore: opts.respect_gitignore,
+        }
+    }
+}
+
 /// Persistent HyperZip configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HyperConfig {
@@ -203,6 +274,11 @@ pub struct HyperConfig {
     /// Run the integrity health check automatically when an archive is opened.
     #[serde(default = "default_true")]
     pub auto_health_check: bool,
+    /// Also verify large entries (> 32 MB) during the automatic health check.
+    /// Disabled by default so opening multi-GB archives stays fast; a manual
+    /// re-check always verifies every entry.
+    #[serde(default)]
+    pub auto_health_check_large_files: bool,
     /// Require Windows Hello (biometric/PIN) verification before unlocking/managing the Password Vault.
     #[serde(default)]
     pub require_windows_hello_for_vault: bool,
@@ -220,6 +296,10 @@ pub struct HyperConfig {
     /// Per-built-in-verb overrides (enabled / order / submenu group).
     #[serde(default)]
     pub shell_builtin_overrides: Vec<BuiltinShellItemOverride>,
+    /// Archive extensions the user assigned to HyperZip as the default handler
+    /// (e.g. `".zip"`). Re-applied on GUI start so associations follow executable updates.
+    #[serde(default)]
+    pub default_archive_exts: Vec<String>,
 
     // ---- Task queue (background batch) settings ----
     /// Maximum number of compress/extract tasks allowed to run in parallel.
@@ -238,6 +318,9 @@ pub struct HyperConfig {
     /// Automatically shut down the machine after every queue task has finished.
     #[serde(default)]
     pub queue_auto_shutdown_on_done: bool,
+    /// Saved compression configuration templates shared between GUI and CLI.
+    #[serde(default)]
+    pub compress_templates: Vec<CompressTemplate>,
 }
 
 fn default_queue_max_concurrent() -> usize {
@@ -298,6 +381,7 @@ impl Default for HyperConfig {
             solid_type_cluster: true,
             auto_try_vault: true,
             auto_health_check: true,
+            auto_health_check_large_files: false,
             require_windows_hello_for_vault: false,
             security: SecurityPolicy::default(),
             recent_archives: Vec::new(),
@@ -306,22 +390,33 @@ impl Default for HyperConfig {
             update_channel: "stable".to_string(),
             shell_custom_items: Vec::new(),
             shell_builtin_overrides: Vec::new(),
+            default_archive_exts: Vec::new(),
             queue_max_concurrent: default_queue_max_concurrent(),
             queue_speed_limit_mb: 0,
             queue_core_mode: CoreMode::All,
             queue_notify_on_done: true,
             queue_auto_shutdown_on_done: false,
+            compress_templates: Vec::new(),
         }
     }
+}
+
+/// Explicitly force portable mode on/off in the current process (safe alternative to mutating env).
+pub fn set_portable_mode(enabled: bool) {
+    FORCE_PORTABLE.store(enabled, Ordering::Relaxed);
 }
 
 /// Check if HyperZip is running in Portable Mode (zero registry, same-dir persistence).
 ///
 /// Activated when either:
+/// - `set_portable_mode(true)` was called in-process (e.g. `--portable`), OR
 /// - `portable.flag` or `hyperzip.portable` exists next to the executable, OR
 /// - `hyperzip.json` exists next to the executable, OR
 /// - environment variable `HYPERZIP_PORTABLE=1` is set.
 pub fn is_portable_mode() -> bool {
+    if FORCE_PORTABLE.load(Ordering::Relaxed) {
+        return true;
+    }
     if std::env::var("HYPERZIP_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -375,8 +470,7 @@ impl HyperConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, json)
     }
 
@@ -388,6 +482,31 @@ impl HyperConfig {
         self.recent_archives.retain(|p| p != &pb);
         self.recent_archives.insert(0, pb);
         self.recent_archives.truncate(15);
+    }
+
+    pub fn find_template(&self, name: &str) -> Option<&CompressTemplate> {
+        self.compress_templates
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn upsert_template(&mut self, template: CompressTemplate) {
+        if let Some(existing) = self
+            .compress_templates
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case(&template.name))
+        {
+            *existing = template;
+        } else {
+            self.compress_templates.push(template);
+        }
+    }
+
+    pub fn remove_template(&mut self, name: &str) -> bool {
+        let before = self.compress_templates.len();
+        self.compress_templates
+            .retain(|t| !t.name.eq_ignore_ascii_case(name));
+        self.compress_templates.len() < before
     }
 }
 

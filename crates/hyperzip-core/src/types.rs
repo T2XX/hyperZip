@@ -22,6 +22,7 @@ pub enum ArchiveFormat {
     TarXz,
     TarBz2,
     TarBr,
+    TarLz4,
     Gz,
     Zst,
     Xz,
@@ -120,6 +121,9 @@ impl ArchiveFormat {
         if base_name.ends_with(".tar.br") || base_name.ends_with(".tbr") {
             return Some(Self::TarBr);
         }
+        if base_name.ends_with(".tar.lz4") || base_name.ends_with(".tlz4") {
+            return Some(Self::TarLz4);
+        }
 
         let ext = Path::new(base_name)
             .extension()?
@@ -127,9 +131,10 @@ impl ArchiveFormat {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "zip" | "jar" | "war" | "apk" | "epub" | "docx" | "xlsx" | "pptx" | "cbz"
-            | "vsix" | "whl" | "nupkg" | "xpi" | "odt" | "ods" | "odp" | "crx" | "xap"
-            | "kmz" | "ipa" => Some(Self::Zip),
+            "zip" | "jar" | "war" | "apk" | "epub" | "docx" | "xlsx" | "pptx" | "cbz" | "vsix"
+            | "whl" | "nupkg" | "xpi" | "odt" | "ods" | "odp" | "crx" | "xap" | "kmz" | "ipa" => {
+                Some(Self::Zip)
+            }
             "7z" => Some(Self::SevenZ),
             "tar" => Some(Self::Tar),
             "gz" | "gzip" => Some(Self::Gz),
@@ -213,7 +218,11 @@ impl ArchiveFormat {
         if header.len() >= 4 && &header[0..4] == b"\xED\xAB\xEE\xDB" {
             return Some(Self::Rpm);
         }
-        if header.len() >= 6 && (&header[0..6] == b"070701" || &header[0..6] == b"070702" || &header[0..6] == b"070707") {
+        if header.len() >= 6
+            && (&header[0..6] == b"070701"
+                || &header[0..6] == b"070702"
+                || &header[0..6] == b"070707")
+        {
             return Some(Self::Cpio);
         }
         if header.len() >= 8 && &header[0..8] == b"vhdxfile" {
@@ -239,6 +248,7 @@ impl ArchiveFormat {
                 | Self::TarXz
                 | Self::TarBz2
                 | Self::TarBr
+                | Self::TarLz4
                 | Self::Gz
                 | Self::Zst
                 | Self::Xz
@@ -248,10 +258,45 @@ impl ArchiveFormat {
         )
     }
 
+    /// Default canonical file extension (without leading dot) for writable formats.
+    pub fn default_extension(&self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::TarZst => "tar.zst",
+            Self::TarXz => "tar.xz",
+            Self::TarBz2 => "tar.bz2",
+            Self::TarBr => "tar.br",
+            Self::TarLz4 => "tar.lz4",
+            Self::Gz => "gz",
+            Self::Zst => "zst",
+            Self::Xz => "xz",
+            Self::Bz2 => "bz2",
+            Self::Br => "br",
+            Self::Lz4 => "lz4",
+            Self::Rar => "rar",
+            Self::Iso => "iso",
+            Self::Cab => "cab",
+            Self::Wim => "wim",
+            Self::Dmg => "dmg",
+            Self::Ar => "ar",
+            Self::Deb => "deb",
+            Self::Rpm => "rpm",
+            Self::Cpio => "cpio",
+            Self::Lzh => "lzh",
+            Self::Vhd => "vhd",
+            Self::Vhdx => "vhdx",
+            Self::Msi => "msi",
+            Self::Sfx | Self::Nsis | Self::Inno => "exe",
+        }
+    }
+
     pub fn is_streaming_compound(&self) -> bool {
         matches!(
             self,
-            Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2 | Self::TarBr
+            Self::TarGz | Self::TarZst | Self::TarXz | Self::TarBz2 | Self::TarBr | Self::TarLz4
         )
     }
 
@@ -286,6 +331,7 @@ impl ArchiveFormat {
             Self::TarXz => "TAR+XZ (.tar.xz)",
             Self::TarBz2 => "TAR+BZip2 (.tar.bz2)",
             Self::TarBr => "TAR+Brotli (.tar.br)",
+            Self::TarLz4 => "TAR+LZ4 (.tar.lz4)",
             Self::Gz => "GZip (.gz)",
             Self::Zst => "Zstd (.zst)",
             Self::Xz => "XZ (.xz)",
@@ -321,6 +367,7 @@ impl ArchiveFormat {
             Self::TarXz,
             Self::TarBz2,
             Self::TarBr,
+            Self::TarLz4,
             Self::Gz,
             Self::Zst,
             Self::Xz,
@@ -351,74 +398,13 @@ impl ArchiveFormat {
     /// and `.001` as the entry point of split volumes.
     pub fn open_dialog_extensions() -> &'static [&'static str] {
         &[
-            "zip",
-            "7z",
-            "tar",
-            "tar.gz",
-            "tgz",
-            "tar.zst",
-            "tzst",
-            "tar.zstd",
-            "tar.xz",
-            "txz",
-            "tar.bz2",
-            "tbz2",
-            "tbz",
-            "tar.br",
-            "tbr",
-            "gz",
-            "gzip",
-            "zst",
-            "zstd",
-            "xz",
-            "bz2",
-            "bzip2",
-            "br",
-            "brotli",
-            "lz4",
-            "rar",
-            "cbr",
-            "iso",
-            "cab",
-            "wim",
-            "esd",
-            "swm",
-            "dmg",
-            "ar",
-            "a",
-            "lib",
-            "deb",
-            "rpm",
-            "cpio",
-            "lzh",
-            "lha",
-            "vhd",
-            "vhdx",
-            "msi",
-            "msp",
-            "mst",
-            "cfb",
-            "exe",
-            "001",
-            "jar",
-            "war",
-            "apk",
-            "epub",
-            "docx",
-            "xlsx",
-            "pptx",
-            "cbz",
-            "vsix",
-            "whl",
-            "nupkg",
-            "xpi",
-            "odt",
-            "ods",
-            "odp",
-            "crx",
-            "xap",
-            "kmz",
-            "ipa",
+            "zip", "7z", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.zstd", "tar.xz", "txz",
+            "tar.bz2", "tbz2", "tbz", "tar.br", "tbr", "tar.lz4", "tlz4", "gz", "gzip", "zst",
+            "zstd", "xz", "bz2", "bzip2", "br", "brotli", "lz4", "rar", "cbr", "iso", "cab", "wim",
+            "esd", "swm", "dmg", "ar", "a", "lib", "deb", "rpm", "cpio", "lzh", "lha", "vhd",
+            "vhdx", "msi", "msp", "mst", "cfb", "exe", "001", "jar", "war", "apk", "epub", "docx",
+            "xlsx", "pptx", "cbz", "vsix", "whl", "nupkg", "xpi", "odt", "ods", "odp", "crx",
+            "xap", "kmz", "ipa",
         ]
     }
 
@@ -432,6 +418,7 @@ impl ArchiveFormat {
             ("TAR.XZ", &["tar.xz"]),
             ("TAR.BZ2", &["tar.bz2"]),
             ("TAR.BR", &["tar.br"]),
+            ("TAR.LZ4", &["tar.lz4"]),
             ("TAR", &["tar"]),
         ]
     }
@@ -569,6 +556,9 @@ pub struct CompressOptions {
     /// Excluded directories are pruned before traversal so large build caches are never scanned.
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    /// Automatically load `.gitignore` rules from input directories when collecting files.
+    #[serde(default)]
+    pub respect_gitignore: bool,
     /// ZIP large-file chunk-parallel compression for the Zstd codec (independent
     /// per-chunk frames merged into one entry). Disable for strict third-party
     /// compatibility with ZIP+Zstd readers that only decode a single frame.
@@ -601,6 +591,7 @@ impl Default for CompressOptions {
             privacy_mode: false,
             delete_sources_after_compress: false,
             exclude_patterns: Vec::new(),
+            respect_gitignore: false,
             zip_mt_zstd: true,
         }
     }
@@ -657,7 +648,9 @@ impl OverwritePolicy {
                     Some(desired.to_path_buf())
                 }
             }
-            OverwritePolicy::AutoRename => Some(auto_rename_path_avoiding(desired, &HashSet::new())),
+            OverwritePolicy::AutoRename => {
+                Some(auto_rename_path_avoiding(desired, &HashSet::new()))
+            }
         }
     }
 }
@@ -801,6 +794,10 @@ pub struct TestReport {
     pub format: ArchiveFormat,
     pub ok: bool,
     pub checked_entries: usize,
+    /// Entries intentionally not verified because they exceed the caller's
+    /// size limit (fast / small-file-only checks).
+    #[serde(default)]
+    pub skipped_entries: usize,
     pub corrupted_entries: Vec<CorruptEntryReport>,
     pub security_alerts: Vec<String>,
     pub elapsed_ms: u64,

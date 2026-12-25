@@ -47,14 +47,22 @@ fn test_rtlo_and_dangerous_filename_detection() {
 fn test_block_rtlo_in_sanitize_archive_path() {
     // `block_rtlo_names` now defaults to `true` — no opt-in required.
     let policy = SecurityPolicy::default();
-    assert!(policy.block_rtlo_names, "RTLO hard block should be on by default");
+    assert!(
+        policy.block_rtlo_names,
+        "RTLO hard block should be on by default"
+    );
     let dest = PathBuf::from("out");
     let res = sanitize_archive_path("evil\u{202E}txt.exe", &dest, &policy);
-    assert!(res.is_err(), "RTLO entry must be blocked under default policy");
+    assert!(
+        res.is_err(),
+        "RTLO entry must be blocked under default policy"
+    );
 
     // Opt-out still works for the rare legitimate case.
-    let mut relaxed = SecurityPolicy::default();
-    relaxed.block_rtlo_names = false;
+    let relaxed = SecurityPolicy {
+        block_rtlo_names: false,
+        ..Default::default()
+    };
     let res2 = sanitize_archive_path("evil\u{202E}txt.exe", &dest, &relaxed);
     assert!(res2.is_ok(), "opt-out should permit RTLO through");
 }
@@ -107,7 +115,14 @@ fn test_delete_sources_after_compress() {
         ..Default::default()
     };
     let cancel = CancelToken::new();
-    HyperEngine::compress(&out_zip, &[secret.clone()], &opts, &cancel, None).unwrap();
+    HyperEngine::compress(
+        &out_zip,
+        std::slice::from_ref(&secret),
+        &opts,
+        &cancel,
+        None,
+    )
+    .unwrap();
 
     assert!(out_zip.exists());
     assert!(!secret.exists(), "source file should have been removed");
@@ -122,7 +137,14 @@ fn test_motw_zone_identifier_inheritance_on_extract() {
 
     let archive = tmp.path().join("downloaded.zip");
     let cancel = CancelToken::new();
-    HyperEngine::compress(&archive, &[input], &CompressOptions::default(), &cancel, None).unwrap();
+    HyperEngine::compress(
+        &archive,
+        &[input],
+        &CompressOptions::default(),
+        &cancel,
+        None,
+    )
+    .unwrap();
 
     // Attach Zone.Identifier=3 (Internet Zone) to the archive
     let zone = hyperzip_win::motw::ZoneIdentifier::internet_zone();
@@ -164,7 +186,10 @@ fn test_password_strength_and_generator() {
     assert_eq!(generated.chars().count(), 24);
     let report = evaluate_password_strength(&generated);
     assert!(
-        matches!(report.level, PasswordStrength::Strong | PasswordStrength::VeryStrong),
+        matches!(
+            report.level,
+            PasswordStrength::Strong | PasswordStrength::VeryStrong
+        ),
         "generated password should be strong, got {:?}",
         report
     );

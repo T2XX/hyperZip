@@ -116,7 +116,7 @@ fn decode_osta_unicode(raw: &[u8]) -> String {
         8 => raw[1..].iter().map(|&c| c as char).collect(),
         16 => {
             let mut u16s = Vec::with_capacity((raw.len() - 1) / 2);
-            for chunk in raw[1..].chunks_exact(2) {
+            for chunk in raw[1..].as_chunks::<2>().0 {
                 u16s.push(u16::from_be_bytes([chunk[0], chunk[1]]));
             }
             String::from_utf16_lossy(&u16s)
@@ -332,9 +332,10 @@ impl UdfVolume {
             }
             None => {
                 // Simple single-partition fallback
-                let start = *self.partitions.get(&loc.part_ref).or_else(|| {
-                    self.partitions.values().next()
-                })?;
+                let start = *self
+                    .partitions
+                    .get(&loc.part_ref)
+                    .or_else(|| self.partitions.values().next())?;
                 Some((start + loc.lbn as u64) * self.block_size)
             }
         }
@@ -360,7 +361,9 @@ fn parse_fe_or_efe_extents(
     buf: &[u8],
 ) -> HyperResult<(bool, u64, Vec<UdfExtent>)> {
     if buf.len() < 176 {
-        return Err(HyperError::CorruptedArchive("Truncated UDF File Entry".into()));
+        return Err(HyperError::CorruptedArchive(
+            "Truncated UDF File Entry".into(),
+        ));
     }
     let tag_id = read_u16_le(buf, 0);
     let file_type = buf[27]; // icbtag.fileType: 4 = directory, 5 = regular file
@@ -502,6 +505,7 @@ fn read_extents_to_vec<R: Read + Seek>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_directory<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -525,13 +529,13 @@ fn parse_directory<R: Read + Seek>(
         return Ok(());
     }
     let fe_buf = read_bytes_at(reader, fe_off, vol.block_size as usize)?;
-    let (is_dir, dir_size, dir_exts) =
-        parse_fe_or_efe_extents(vol, icb.loc.part_ref, &fe_buf)?;
+    let (is_dir, dir_size, dir_exts) = parse_fe_or_efe_extents(vol, icb.loc.part_ref, &fe_buf)?;
     if !is_dir {
         return Ok(());
     }
 
-    let dir_data = read_extents_to_vec(reader, &dir_exts, (dir_size as usize).min(32 * 1024 * 1024))?;
+    let dir_data =
+        read_extents_to_vec(reader, &dir_exts, (dir_size as usize).min(32 * 1024 * 1024))?;
     let mut pos = 0usize;
     let mut subdirs: Vec<(String, LongAd)> = Vec::new();
 
@@ -599,7 +603,16 @@ fn parse_directory<R: Read + Seek>(
     }
 
     for (sub_path, sub_icb) in subdirs {
-        let _ = parse_directory(reader, file_len, vol, sub_icb, &sub_path, out, visited, depth + 1);
+        let _ = parse_directory(
+            reader,
+            file_len,
+            vol,
+            sub_icb,
+            &sub_path,
+            out,
+            visited,
+            depth + 1,
+        );
     }
 
     Ok(())
@@ -625,13 +638,21 @@ pub fn parse_udf_records(path: &Path) -> HyperResult<(Option<String>, Vec<UdfRec
         ));
     }
     // RootDirectoryICB is at offset 400 (16 bytes)
-    let root_icb = LongAd::from_bytes(&fsd_buf[400..416]).ok_or_else(|| {
-        HyperError::CorruptedArchive("UDF FSD missing RootDirectoryICB".into())
-    })?;
+    let root_icb = LongAd::from_bytes(&fsd_buf[400..416])
+        .ok_or_else(|| HyperError::CorruptedArchive("UDF FSD missing RootDirectoryICB".into()))?;
 
     let mut records = Vec::new();
     let mut visited = HashSet::new();
-    parse_directory(&mut f, file_len, &vol, root_icb, "", &mut records, &mut visited, 0)?;
+    parse_directory(
+        &mut f,
+        file_len,
+        &vol,
+        root_icb,
+        "",
+        &mut records,
+        &mut visited,
+        0,
+    )?;
     Ok((vol.volume_id, records))
 }
 

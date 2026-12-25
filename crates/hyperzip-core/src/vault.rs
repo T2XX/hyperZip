@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const VAULT_ENTROPY: &[u8] = b"HyperZip-V2-DPAPI-PasswordVault-Entropy-2026";
+const VAULT_SM2_ENTROPY: &[u8] = b"HyperZip-V2-DPAPI-SM2Key-Entropy-2026";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredPasswordItem {
@@ -22,9 +23,29 @@ struct StoredPasswordItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSm2KeyItem {
+    id: u64,
+    label: String,
+    dist_id: String,
+    public_key_hex: String,
+    /// Hex-encoded DPAPI-protected UTF-8 SM2 secret key hex bytes.
+    cipher_hex: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultEntrySummary {
     pub id: u64,
     pub label: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sm2KeySummary {
+    pub id: u64,
+    pub label: String,
+    pub dist_id: String,
+    pub public_key_hex: String,
     pub created_at: String,
 }
 
@@ -32,7 +53,22 @@ pub struct VaultEntrySummary {
 struct VaultFile {
     version: u32,
     next_id: u64,
+    #[serde(default)]
     items: Vec<StoredPasswordItem>,
+    #[serde(default)]
+    sm2_keys: Vec<StoredSm2KeyItem>,
+}
+
+fn dpapi_unprotect_string(
+    cipher: &[u8],
+    entropy: &[u8],
+    label: &str,
+) -> HyperResult<Zeroizing<String>> {
+    let plain = hyperzip_win::dpapi::dpapi_unprotect(cipher, entropy)?;
+    let s = std::str::from_utf8(&plain).map_err(|e| {
+        crate::error::HyperError::InvalidArgument(format!("Invalid {label} UTF-8: {e}"))
+    })?;
+    Ok(Zeroizing::new(s.to_owned()))
 }
 
 /// DPAPI-encrypted local password vault.
@@ -48,19 +84,24 @@ impl PasswordVault {
     }
 
     /// Open or initialize a vault at a custom file path.
+    ///
+    /// Returns an error rather than silently replacing the vault if the existing
+    /// file cannot be parsed, preventing permanent loss of stored secrets.
     pub fn open_at(path: PathBuf) -> HyperResult<Self> {
         let data = if path.exists() {
             let text = std::fs::read_to_string(&path)?;
-            serde_json::from_str::<VaultFile>(&text).unwrap_or_else(|_| VaultFile {
-                version: 2,
-                next_id: 1,
-                items: Vec::new(),
-            })
+            serde_json::from_str::<VaultFile>(&text).map_err(|e| {
+                crate::error::HyperError::CorruptedArchive(format!(
+                    "Password vault '{}' is corrupted and cannot be parsed ({e}). Refusing to overwrite existing data.",
+                    path.display()
+                ))
+            })?
         } else {
             VaultFile {
                 version: 2,
                 next_id: 1,
                 items: Vec::new(),
+                sm2_keys: Vec::new(),
             }
         };
         Ok(Self { path, data })
@@ -114,11 +155,8 @@ impl PasswordVault {
         let cipher = hex::decode(&item.cipher_hex).map_err(|e| {
             crate::error::HyperError::InvalidArgument(format!("Invalid vault cipher hex: {e}"))
         })?;
-        let plain = hyperzip_win::dpapi::dpapi_unprotect(&cipher, VAULT_ENTROPY)?;
-        let s = String::from_utf8(plain.to_vec()).map_err(|e| {
-            crate::error::HyperError::InvalidArgument(format!("Invalid vault password UTF-8: {e}"))
-        })?;
-        Ok(Some(Zeroizing::new(s)))
+        let plain = dpapi_unprotect_string(&cipher, VAULT_ENTROPY, "vault password")?;
+        Ok(Some(plain))
     }
 
     /// Remove a password entry by its numeric ID.
@@ -151,14 +189,80 @@ impl PasswordVault {
         let mut out = Vec::with_capacity(self.data.items.len());
         for item in &self.data.items {
             if let Ok(cipher) = hex::decode(&item.cipher_hex) {
-                if let Ok(plain) = hyperzip_win::dpapi::dpapi_unprotect(&cipher, VAULT_ENTROPY) {
-                    if let Ok(s) = String::from_utf8(plain.to_vec()) {
-                        out.push(Zeroizing::new(s));
-                    }
+                if let Ok(s) = dpapi_unprotect_string(&cipher, VAULT_ENTROPY, "vault password") {
+                    out.push(s);
                 }
             }
         }
         out
+    }
+
+    /// Encrypt and store an SM2 private key inside the DPAPI vault.
+    ///
+    /// Stored separately from archive unlock passwords so it is never tried
+    /// during silent archive unlocking.
+    pub fn add_sm2_key(
+        &mut self,
+        label: impl Into<String>,
+        dist_id: impl Into<String>,
+        public_key_hex: impl Into<String>,
+        secret_key_hex: &str,
+    ) -> HyperResult<u64> {
+        let cipher = hyperzip_win::dpapi::dpapi_protect(
+            secret_key_hex.trim().as_bytes(),
+            VAULT_SM2_ENTROPY,
+        )?;
+        let id = self.data.next_id.max(1);
+        self.data.next_id = id + 1;
+        self.data.version = 2;
+        self.data.sm2_keys.push(StoredSm2KeyItem {
+            id,
+            label: label.into(),
+            dist_id: dist_id.into(),
+            public_key_hex: public_key_hex.into(),
+            cipher_hex: hex::encode(cipher),
+            created_at: Utc::now().to_rfc3339(),
+        });
+        self.save()?;
+        Ok(id)
+    }
+
+    /// Decrypt and return a stored SM2 private key wrapped in `Zeroizing<String>`.
+    pub fn get_sm2_secret_key(&self, id: u64) -> HyperResult<Option<Zeroizing<String>>> {
+        let Some(item) = self.data.sm2_keys.iter().find(|i| i.id == id) else {
+            return Ok(None);
+        };
+        let cipher = hex::decode(&item.cipher_hex).map_err(|e| {
+            crate::error::HyperError::InvalidArgument(format!("Invalid SM2 key cipher hex: {e}"))
+        })?;
+        let plain = dpapi_unprotect_string(&cipher, VAULT_SM2_ENTROPY, "SM2 key")?;
+        Ok(Some(plain))
+    }
+
+    /// List stored SM2 keys (metadata only; never exposes plaintext private keys).
+    pub fn list_sm2_keys(&self) -> Vec<Sm2KeySummary> {
+        self.data
+            .sm2_keys
+            .iter()
+            .map(|i| Sm2KeySummary {
+                id: i.id,
+                label: i.label.clone(),
+                dist_id: i.dist_id.clone(),
+                public_key_hex: i.public_key_hex.clone(),
+                created_at: i.created_at.clone(),
+            })
+            .collect()
+    }
+
+    /// Remove a stored SM2 key entry by its numeric ID.
+    pub fn remove_sm2_key(&mut self, id: u64) -> HyperResult<bool> {
+        let before = self.data.sm2_keys.len();
+        self.data.sm2_keys.retain(|item| item.id != id);
+        let removed = self.data.sm2_keys.len() != before;
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
     }
 
     /// Verify user identity via Windows Hello (fingerprint / face / PIN) before accessing vault secrets.

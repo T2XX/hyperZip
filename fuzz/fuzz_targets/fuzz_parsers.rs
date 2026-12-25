@@ -18,8 +18,8 @@ fuzz_target!(|data: &[u8]| {
 
     // 2. Fuzz archive header parsers across formats based on selector byte
     let exts = [
-        "zip", "7z", "tar", "tar.gz", "tar.zst", "cab", "ar", "cpio", "rpm", "iso", "wim", "dmg",
-        "vhd", "vhdx", "lzh",
+        "zip", "7z", "tar", "tar.gz", "tar.zst", "tar.br", "tar.lz4", "cab", "ar", "cpio", "rpm",
+        "iso", "wim", "esd", "swm", "msi", "exe", "dmg", "vhd", "vhdx", "lzh",
     ];
     let ext = exts[(data[0] as usize) % exts.len()];
     if let Ok(tmp) = tempfile::tempdir() {

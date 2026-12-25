@@ -15,6 +15,8 @@ pub enum HashAlgorithm {
     Blake3,
     Sha256,
     Crc32,
+    /// 国密 SM3 (GB/T 32905-2016).
+    Sm3,
 }
 
 impl HashAlgorithm {
@@ -23,8 +25,36 @@ impl HashAlgorithm {
             Self::Blake3 => "blake3",
             Self::Sha256 => "sha256",
             Self::Crc32 => "crc32",
+            Self::Sm3 => "sm3",
         }
     }
+}
+
+/// Compute the 国密 SM3 digest of a byte slice.
+pub fn sm3_hex(data: &[u8]) -> String {
+    use sm3::Digest;
+    let mut h = sm3::Sm3::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+/// Stream the 国密 SM3 digest of a file (constant memory, cancellation aware).
+pub fn sm3_file_hex(path: &Path, cancel: Option<&CancelToken>) -> HyperResult<String> {
+    use sm3::Digest;
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut h = sm3::Sm3::new();
+    loop {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Complete digest bundle for a file or byte stream.
@@ -36,6 +66,9 @@ pub struct FileHashes {
     pub sha256: String,
     pub crc32: String,
     pub crc32_u32: u32,
+    /// 国密 SM3 digest.
+    #[serde(default)]
+    pub sm3: String,
 }
 
 /// Result of verifying a single entry in a hash manifest.
@@ -83,60 +116,27 @@ pub fn compute_bytes_hashes(data: &[u8]) -> FileHashes {
         sha256: sha256_hex,
         crc32: format!("{crc_val:08x}"),
         crc32_u32: crc_val,
+        sm3: sm3_hex(data),
     }
 }
 
-/// Compute BLAKE3, SHA-256, and CRC32 for a file on disk using zero-copy mmap
-/// (when suitable) or bounded 1 MiB streaming buffer.
+/// Compute BLAKE3, SHA-256, CRC32, and SM3 for a file on disk using safe,
+/// bounded-memory streaming (4 MiB chunks) with parallel hasher updates via `rayon`.
+/// Avoids `unsafe` memory mapping so concurrent external truncation cannot cause UB.
 pub fn compute_file_hashes(path: &Path, cancel: Option<&CancelToken>) -> HyperResult<FileHashes> {
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
     let file = File::open(path)?;
     let size = file.metadata()?.len();
 
-    // Fast path: memory-map files >= 256 KiB and <= 2 GiB for SIMD + Rayon BLAKE3
-    if size >= 256 * 1024 && size <= 2 * 1024 * 1024 * 1024 {
-        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-            if let Some(c) = cancel {
-                c.check()?;
-            }
-            let data: &[u8] = &mmap;
-            let (blake3_hex, (sha256_hex, crc_val)) = rayon::join(
-                || {
-                    let mut h = blake3::Hasher::new();
-                    h.update_rayon(data);
-                    h.finalize().to_hex().to_string()
-                },
-                || {
-                    rayon::join(
-                        || {
-                            let mut h = Sha256::new();
-                            h.update(data);
-                            hex::encode(h.finalize())
-                        },
-                        || {
-                            let mut h = crc32fast::Hasher::new();
-                            h.update(data);
-                            h.finalize()
-                        },
-                    )
-                },
-            );
-            return Ok(FileHashes {
-                path: path.to_path_buf(),
-                size,
-                blake3: blake3_hex,
-                sha256: sha256_hex,
-                crc32: format!("{crc_val:08x}"),
-                crc32_u32: crc_val,
-            });
-        }
-    }
-
-    // Streaming bounded-memory path (handles > 2 GiB files with constant 1 MiB RAM)
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut reader = BufReader::with_capacity(CHUNK_SIZE, file);
+    let mut buf = vec![0u8; CHUNK_SIZE];
     let mut b3 = blake3::Hasher::new();
     let mut sha = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
+    let mut sm3 = {
+        use sm3::Digest;
+        sm3::Sm3::new()
+    };
 
     loop {
         if let Some(c) = cancel {
@@ -147,12 +147,46 @@ pub fn compute_file_hashes(path: &Path, cancel: Option<&CancelToken>) -> HyperRe
             break;
         }
         let chunk = &buf[..n];
-        b3.update(chunk);
-        sha.update(chunk);
-        crc.update(chunk);
+        if n >= 256 * 1024 {
+            rayon::join(
+                || {
+                    b3.update_rayon(chunk);
+                },
+                || {
+                    rayon::join(
+                        || {
+                            sha.update(chunk);
+                        },
+                        || {
+                            rayon::join(
+                                || {
+                                    crc.update(chunk);
+                                },
+                                || {
+                                    use sm3::Digest;
+                                    sm3.update(chunk);
+                                },
+                            )
+                        },
+                    )
+                },
+            );
+        } else {
+            b3.update(chunk);
+            sha.update(chunk);
+            crc.update(chunk);
+            {
+                use sm3::Digest;
+                sm3.update(chunk);
+            }
+        }
     }
 
     let crc_val = crc.finalize();
+    let sm3_val = {
+        use sm3::Digest;
+        hex::encode(sm3.finalize())
+    };
     Ok(FileHashes {
         path: path.to_path_buf(),
         size,
@@ -160,10 +194,88 @@ pub fn compute_file_hashes(path: &Path, cancel: Option<&CancelToken>) -> HyperRe
         sha256: hex::encode(sha.finalize()),
         crc32: format!("{crc_val:08x}"),
         crc32_u32: crc_val,
+        sm3: sm3_val,
     })
 }
 
-/// Export a standard `.sha256` / `.blake3` / `.crc32` checksum manifest file
+/// Compute a single hash digest for a file (fast path for single-algorithm
+/// manifest export and verification without computing unrelated algorithms).
+pub fn compute_file_hash(
+    path: &Path,
+    algo: HashAlgorithm,
+    cancel: Option<&CancelToken>,
+) -> HyperResult<String> {
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(CHUNK_SIZE, file);
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    match algo {
+        HashAlgorithm::Blake3 => {
+            let mut h = blake3::Hasher::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &buf[..n];
+                if n >= 256 * 1024 {
+                    h.update_rayon(chunk);
+                } else {
+                    h.update(chunk);
+                }
+            }
+            Ok(h.finalize().to_hex().to_string())
+        }
+        HashAlgorithm::Sha256 => {
+            let mut h = Sha256::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+        HashAlgorithm::Crc32 => {
+            let mut h = crc32fast::Hasher::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(format!("{:08x}", h.finalize()))
+        }
+        HashAlgorithm::Sm3 => {
+            use sm3::Digest;
+            let mut h = sm3::Sm3::new();
+            loop {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+    }
+}
+
+/// Export a standard `.sha256` / `.blake3` / `.crc32` / `.sm3` checksum manifest file
 /// compatible with `sha256sum` / `b3sum` (`<hex>  <filename>`).
 pub fn export_manifest(
     files: &[PathBuf],
@@ -183,6 +295,7 @@ pub fn export_manifest(
             HashAlgorithm::Blake3 => &h.blake3,
             HashAlgorithm::Sha256 => &h.sha256,
             HashAlgorithm::Crc32 => &h.crc32,
+            HashAlgorithm::Sm3 => &h.sm3,
         };
         let display = h
             .path
@@ -210,6 +323,7 @@ pub fn verify_manifest(
         {
             Some("blake3") | Some("b3") => HashAlgorithm::Blake3,
             Some("crc32") | Some("sfv") => HashAlgorithm::Crc32,
+            Some("sm3") => HashAlgorithm::Sm3,
             _ => HashAlgorithm::Sha256,
         }
     });
@@ -253,13 +367,8 @@ pub fn verify_manifest(
             base_dir.join(raw_name)
         };
 
-        match compute_file_hashes(&target_path, cancel) {
-            Ok(h) => {
-                let actual = match algo {
-                    HashAlgorithm::Blake3 => h.blake3,
-                    HashAlgorithm::Sha256 => h.sha256,
-                    HashAlgorithm::Crc32 => h.crc32,
-                };
+        match compute_file_hash(&target_path, algo, cancel) {
+            Ok(actual) => {
                 let ok = actual.eq_ignore_ascii_case(&expected);
                 if ok {
                     passed += 1;

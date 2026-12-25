@@ -67,13 +67,57 @@ pub struct PasswordStrengthReport {
 
 /// Built-in offline blacklist of the most commonly breached / trivial passwords.
 const COMMON_WEAK_PASSWORDS: &[&str] = &[
-    "password", "123456", "12345678", "123456789", "1234567890", "qwerty", "abc123",
-    "111111", "000000", "123123", "admin", "letmein", "welcome", "monkey", "dragon",
-    "master", "iloveyou", "sunshine", "princess", "football", "shadow", "superman",
-    "qazwsx", "1qaz2wsx", "666666", "888888", "5201314", "1234567", "12345", "1234",
-    "password1", "password123", "p@ssword", "p@ssw0rd", "passw0rd", "root", "test",
-    "guest", "default", "changeme", "qwerty123", "asdfgh", "zxcvbn", "112233", "654321",
-    "hyperzip", "archive", "secret", "zip", "7zip", "winrar",
+    "password",
+    "123456",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "qwerty",
+    "abc123",
+    "111111",
+    "000000",
+    "123123",
+    "admin",
+    "letmein",
+    "welcome",
+    "monkey",
+    "dragon",
+    "master",
+    "iloveyou",
+    "sunshine",
+    "princess",
+    "football",
+    "shadow",
+    "superman",
+    "qazwsx",
+    "1qaz2wsx",
+    "666666",
+    "888888",
+    "5201314",
+    "1234567",
+    "12345",
+    "1234",
+    "password1",
+    "password123",
+    "p@ssword",
+    "p@ssw0rd",
+    "passw0rd",
+    "root",
+    "test",
+    "guest",
+    "default",
+    "changeme",
+    "qwerty123",
+    "asdfgh",
+    "zxcvbn",
+    "112233",
+    "654321",
+    "hyperzip",
+    "archive",
+    "secret",
+    "zip",
+    "7zip",
+    "winrar",
 ];
 
 fn has_repeated_run(s: &str, min_run: usize) -> bool {
@@ -104,10 +148,16 @@ fn has_sequential_run(s: &str, min_run: usize) -> bool {
     let mut asc = 1usize;
     let mut desc = 1usize;
     for w in bytes.windows(2) {
-        if w[1] == w[0].wrapping_add(1) && w[0].is_ascii_alphanumeric() && w[1].is_ascii_alphanumeric() {
+        if w[1] == w[0].wrapping_add(1)
+            && w[0].is_ascii_alphanumeric()
+            && w[1].is_ascii_alphanumeric()
+        {
             asc += 1;
             desc = 1;
-        } else if w[0] == w[1].wrapping_add(1) && w[0].is_ascii_alphanumeric() && w[1].is_ascii_alphanumeric() {
+        } else if w[0] == w[1].wrapping_add(1)
+            && w[0].is_ascii_alphanumeric()
+            && w[1].is_ascii_alphanumeric()
+        {
             desc += 1;
             asc = 1;
         } else {
@@ -141,8 +191,10 @@ pub fn evaluate_password_strength(password: &str) -> PasswordStrengthReport {
     let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
     let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
     let has_digit = password.chars().any(|c| c.is_ascii_digit());
-    let has_symbol = password.chars().any(|c| !c.is_ascii_alphanumeric() && c.is_ascii());
-    let has_unicode = password.chars().any(|c| !c.is_ascii());
+    let has_symbol = password
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && c.is_ascii());
+    let has_unicode = !password.is_ascii();
 
     let mut charset_size = 0.0f64;
     if has_lower {
@@ -278,7 +330,11 @@ pub fn generate_strong_password(opts: &PasswordGenOptions) -> Zeroizing<String> 
         groups.push(symbols);
     }
     if groups.is_empty() {
-        groups.push("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().collect());
+        groups.push(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                .chars()
+                .collect(),
+        );
     }
 
     let mut pool: Vec<char> = Vec::new();
@@ -286,7 +342,7 @@ pub fn generate_strong_password(opts: &PasswordGenOptions) -> Zeroizing<String> 
         pool.extend_from_slice(g);
     }
 
-    let len = opts.length.max(groups.len()).max(8).min(256);
+    let len = opts.length.max(groups.len()).clamp(8, 256);
     let mut out = Vec::with_capacity(len);
     let mut rng = OsRng;
 
@@ -349,75 +405,65 @@ impl Default for PassphraseOptions {
 }
 
 const ADJECTIVES: &[&str] = &[
-    "amber", "ancient", "arctic", "azure", "bold", "brave", "bright", "brisk",
-    "calm", "cedar", "clear", "clever", "cobalt", "cool", "copper", "coral",
-    "cozy", "crisp", "crystal", "curious", "daring", "deep", "deft", "distant",
-    "eager", "early", "easy", "emerald", "fair", "fast", "fierce", "fine",
-    "firm", "fleet", "fresh", "frosty", "gentle", "gilded", "glad", "glossy",
-    "golden", "grand", "green", "happy", "hardy", "hazy", "honest", "icy",
-    "indigo", "ivory", "jade", "jolly", "keen", "kind", "lively", "lone",
-    "loud", "lucid", "lunar", "magic", "maple", "mellow", "merry", "mild",
-    "misty", "modern", "mossy", "neat", "nimble", "noble", "north", "ochre",
-    "olive", "open", "pale", "pastel", "peaceful", "pine", "plain", "placid",
-    "proud", "pure", "quiet", "rapid", "rare", "red", "rich", "robust",
-    "rosy", "royal", "rustic", "safe", "salty", "sandy", "serene", "sharp",
-    "shiny", "silent", "silver", "simple", "sleek", "slim", "smart", "smooth",
-    "snowy", "soft", "solar", "solid", "sonic", "south", "spare", "spicy",
-    "spry", "stark", "steady", "still", "stone", "stout", "sunny", "super",
-    "sweet", "swift", "tall", "tame", "teal", "tender", "tidy", "tiny",
-    "tough", "true", "umber", "urban", "vast", "velvet", "vivid", "warm",
-    "west", "white", "wild", "wise", "witty", "wooden", "young", "zesty",
+    "amber", "ancient", "arctic", "azure", "bold", "brave", "bright", "brisk", "calm", "cedar",
+    "clear", "clever", "cobalt", "cool", "copper", "coral", "cozy", "crisp", "crystal", "curious",
+    "daring", "deep", "deft", "distant", "eager", "early", "easy", "emerald", "fair", "fast",
+    "fierce", "fine", "firm", "fleet", "fresh", "frosty", "gentle", "gilded", "glad", "glossy",
+    "golden", "grand", "green", "happy", "hardy", "hazy", "honest", "icy", "indigo", "ivory",
+    "jade", "jolly", "keen", "kind", "lively", "lone", "loud", "lucid", "lunar", "magic", "maple",
+    "mellow", "merry", "mild", "misty", "modern", "mossy", "neat", "nimble", "noble", "north",
+    "ochre", "olive", "open", "pale", "pastel", "peaceful", "pine", "plain", "placid", "proud",
+    "pure", "quiet", "rapid", "rare", "red", "rich", "robust", "rosy", "royal", "rustic", "safe",
+    "salty", "sandy", "serene", "sharp", "shiny", "silent", "silver", "simple", "sleek", "slim",
+    "smart", "smooth", "snowy", "soft", "solar", "solid", "sonic", "south", "spare", "spicy",
+    "spry", "stark", "steady", "still", "stone", "stout", "sunny", "super", "sweet", "swift",
+    "tall", "tame", "teal", "tender", "tidy", "tiny", "tough", "true", "umber", "urban", "vast",
+    "velvet", "vivid", "warm", "west", "white", "wild", "wise", "witty", "wooden", "young",
+    "zesty",
 ];
 
 const NOUNS: &[&str] = &[
-    "acorn", "anchor", "apple", "arch", "arrow", "aspen", "atlas", "badge",
-    "baker", "bamboo", "banjo", "basin", "beach", "beacon", "bear", "berry",
-    "bison", "blade", "bloom", "boat", "breeze", "brick", "bridge", "brook",
-    "cabin", "cactus", "camel", "canal", "canoe", "canyon", "carpet", "castle",
-    "cedar", "chalk", "cherry", "chess", "chime", "cliff", "clock", "cloud",
-    "clover", "coast", "coffee", "comet", "compass", "crane", "creek", "crest",
-    "crown", "daisy", "deer", "delta", "desert", "diary", "dolphin", "dragon",
-    "drum", "dune", "eagle", "echo", "ember", "falcon", "feather", "fern",
-    "field", "finch", "flame", "flint", "flute", "forest", "forge", "fox",
-    "frost", "galaxy", "garden", "garnet", "gate", "gazelle", "geyser", "glacier",
-    "globe", "grain", "granite", "grape", "grove", "guitar", "harbor", "hare",
-    "haven", "hawk", "hazel", "hearth", "helix", "heron", "hill", "honey",
-    "island", "jacket", "jaguar", "jewel", "jungle", "kestrel", "kettle", "kite",
-    "koala", "lagoon", "lantern", "larch", "laurel", "lemon", "lilac", "linden",
-    "lion", "lotus", "lynx", "magnet", "mango", "marble", "marsh", "meadow",
-    "melon", "mesa", "meteor", "mint", "mirror", "mist", "mosaic", "moose",
-    "needle", "nimbus", "nutmeg", "oasis", "ocean", "onyx", "opal", "orange",
-    "orbit", "orchid", "osprey", "otter", "owl", "paddle", "palm", "panda",
-    "paper", "path", "peach", "pearl", "pebble", "pelican", "pepper", "petal",
-    "pine", "planet", "plaza", "plume", "pocket", "pond", "poplar", "porch",
-    "prism", "puma", "quartz", "quill", "quilt", "rabbit", "radar", "rain",
-    "raven", "reef", "ridge", "ripple", "river", "robin", "rocket", "rowan",
-    "ruby", "saddle", "sail", "salmon", "sand", "saturn", "scarf", "scroll",
-    "seed", "shadow", "shell", "shield", "shore", "slate", "slope", "smoke",
-    "spark", "sparrow", "sphere", "spruce", "star", "stream", "summit", "sun",
-    "swan", "table", "temple", "thistle", "thorn", "thrush", "tiger", "timber",
-    "topaz", "tower", "trail", "tree", "tulip", "tundra", "tunnel", "turtle",
-    "valley", "vessel", "violet", "vista", "walnut", "wave", "whale", "willow",
-    "window", "wind", "winter", "wolf", "wood", "wren", "zenith", "zephyr",
+    "acorn", "anchor", "apple", "arch", "arrow", "aspen", "atlas", "badge", "baker", "bamboo",
+    "banjo", "basin", "beach", "beacon", "bear", "berry", "bison", "blade", "bloom", "boat",
+    "breeze", "brick", "bridge", "brook", "cabin", "cactus", "camel", "canal", "canoe", "canyon",
+    "carpet", "castle", "cedar", "chalk", "cherry", "chess", "chime", "cliff", "clock", "cloud",
+    "clover", "coast", "coffee", "comet", "compass", "crane", "creek", "crest", "crown", "daisy",
+    "deer", "delta", "desert", "diary", "dolphin", "dragon", "drum", "dune", "eagle", "echo",
+    "ember", "falcon", "feather", "fern", "field", "finch", "flame", "flint", "flute", "forest",
+    "forge", "fox", "frost", "galaxy", "garden", "garnet", "gate", "gazelle", "geyser", "glacier",
+    "globe", "grain", "granite", "grape", "grove", "guitar", "harbor", "hare", "haven", "hawk",
+    "hazel", "hearth", "helix", "heron", "hill", "honey", "island", "jacket", "jaguar", "jewel",
+    "jungle", "kestrel", "kettle", "kite", "koala", "lagoon", "lantern", "larch", "laurel",
+    "lemon", "lilac", "linden", "lion", "lotus", "lynx", "magnet", "mango", "marble", "marsh",
+    "meadow", "melon", "mesa", "meteor", "mint", "mirror", "mist", "mosaic", "moose", "needle",
+    "nimbus", "nutmeg", "oasis", "ocean", "onyx", "opal", "orange", "orbit", "orchid", "osprey",
+    "otter", "owl", "paddle", "palm", "panda", "paper", "path", "peach", "pearl", "pebble",
+    "pelican", "pepper", "petal", "pine", "planet", "plaza", "plume", "pocket", "pond", "poplar",
+    "porch", "prism", "puma", "quartz", "quill", "quilt", "rabbit", "radar", "rain", "raven",
+    "reef", "ridge", "ripple", "river", "robin", "rocket", "rowan", "ruby", "saddle", "sail",
+    "salmon", "sand", "saturn", "scarf", "scroll", "seed", "shadow", "shell", "shield", "shore",
+    "slate", "slope", "smoke", "spark", "sparrow", "sphere", "spruce", "star", "stream", "summit",
+    "sun", "swan", "table", "temple", "thistle", "thorn", "thrush", "tiger", "timber", "topaz",
+    "tower", "trail", "tree", "tulip", "tundra", "tunnel", "turtle", "valley", "vessel", "violet",
+    "vista", "walnut", "wave", "whale", "willow", "window", "wind", "winter", "wolf", "wood",
+    "wren", "zenith", "zephyr",
 ];
 
 const VERBS: &[&str] = &[
-    "admires", "anchors", "awakens", "balances", "beholds", "blesses", "boards", "builds",
-    "calls", "carries", "carves", "catches", "charts", "chases", "checks", "cheers",
-    "chooses", "climbs", "closes", "collects", "colors", "crafts", "crosses", "dances",
-    "draws", "dreams", "drifts", "drives", "drops", "earns", "echoes", "enters",
-    "explores", "faces", "fetches", "finds", "flies", "floats", "follows", "forges",
-    "frames", "gains", "gathers", "gazes", "glides", "glows", "greets", "grows",
-    "guards", "guides", "hears", "helps", "hides", "holds", "honors", "hopes",
-    "hunts", "joins", "jumps", "keeps", "knows", "lands", "laughs", "leads",
-    "leaps", "learns", "leaves", "lends", "lifts", "lights", "likes", "links",
-    "listens", "locks", "looks", "loves", "makes", "maps", "marks", "meets",
-    "mends", "merges", "minds", "moves", "names", "notes", "opens", "orbits",
-    "packs", "paints", "passes", "picks", "pilots", "places", "plans", "plants",
-    "plays", "plucks", "points", "pulls", "pushes", "protects", "races", "raises",
-    "reads", "reaches", "rests", "rides", "rings", "rises", "roams", "rolls",
-    "rows", "runs", "sails", "saves", "scans", "sculpts", "seeks", "sees",
-    "sends", "shapes", "shares", "shines", "shows", "sings", "skips", "smiles",
+    "admires", "anchors", "awakens", "balances", "beholds", "blesses", "boards", "builds", "calls",
+    "carries", "carves", "catches", "charts", "chases", "checks", "cheers", "chooses", "climbs",
+    "closes", "collects", "colors", "crafts", "crosses", "dances", "draws", "dreams", "drifts",
+    "drives", "drops", "earns", "echoes", "enters", "explores", "faces", "fetches", "finds",
+    "flies", "floats", "follows", "forges", "frames", "gains", "gathers", "gazes", "glides",
+    "glows", "greets", "grows", "guards", "guides", "hears", "helps", "hides", "holds", "honors",
+    "hopes", "hunts", "joins", "jumps", "keeps", "knows", "lands", "laughs", "leads", "leaps",
+    "learns", "leaves", "lends", "lifts", "lights", "likes", "links", "listens", "locks", "looks",
+    "loves", "makes", "maps", "marks", "meets", "mends", "merges", "minds", "moves", "names",
+    "notes", "opens", "orbits", "packs", "paints", "passes", "picks", "pilots", "places", "plans",
+    "plants", "plays", "plucks", "points", "pulls", "pushes", "protects", "races", "raises",
+    "reads", "reaches", "rests", "rides", "rings", "rises", "roams", "rolls", "rows", "runs",
+    "sails", "saves", "scans", "sculpts", "seeks", "sees", "sends", "shapes", "shares", "shines",
+    "shows", "sings", "skips", "smiles",
 ];
 
 fn fmt_word(word: &str, capitalize: bool) -> String {

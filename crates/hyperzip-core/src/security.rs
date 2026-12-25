@@ -184,29 +184,25 @@ pub fn format_safe_display_name(name: &str) -> String {
 }
 
 const DECOY_EXTENSIONS: &[&str] = &[
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv",
-    "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "mp4", "mp3", "wav",
-    "avi", "mkv", "zip", "rar", "7z", "tar",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "jpg", "jpeg", "png",
+    "gif", "bmp", "webp", "svg", "mp4", "mp3", "wav", "avi", "mkv", "zip", "rar", "7z", "tar",
 ];
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "exe", "scr", "com", "msi", "msp", "cpl", "dll", "ocx", "sys", "drv",
-    "jar", "msc", "appx", "msix",
+    "exe", "scr", "com", "msi", "msp", "cpl", "dll", "ocx", "sys", "drv", "jar", "msc", "appx",
+    "msix",
 ];
 
 const SCRIPT_EXTENSIONS: &[&str] = &[
-    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf",
-    "wsh", "hta", "reg", "inf", "pyw", "sh",
+    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "reg",
+    "inf", "pyw", "sh",
 ];
 
 const SHORTCUT_EXTENSIONS: &[&str] = &["lnk", "pif", "url", "scf", "desktop"];
 
 /// Inspect an archive entry path for RTLO spoofing, double extensions, scripts, shortcuts, and executables.
 pub fn inspect_entry_risk(entry_path: &str) -> FileRiskReport {
-    let base = entry_path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(entry_path);
+    let base = entry_path.rsplit(['/', '\\']).next().unwrap_or(entry_path);
 
     let mut level = RiskLevel::Safe;
     let mut reasons = Vec::new();
@@ -369,6 +365,13 @@ pub fn sanitize_archive_path(
         }
         if policy.block_ntfs_ads && segment.contains(':') {
             return Err(HyperError::ZipSlipBlocked(raw_entry_path.to_string()));
+        }
+        // Reject trailing dots or spaces that Windows silently strips, which can
+        // cause filename collisions or bypass extension checks.
+        if segment.ends_with([' ', '.']) {
+            return Err(HyperError::ZipSlipBlocked(format!(
+                "Trailing dot or space in '{raw_entry_path}'"
+            )));
         }
 
         // Check Windows reserved device names (with or without extension, e.g. "CON.txt")
@@ -566,7 +569,11 @@ impl SecurityPolicy {
     /// Add an archive to the persistent trust list (deduped, normalized).
     pub fn trust_archive(&mut self, archive_path: &Path) {
         let key = Self::normalize_archive_key(archive_path);
-        if !self.trusted_archives.iter().any(|t| t.eq_ignore_ascii_case(&key)) {
+        if !self
+            .trusted_archives
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&key))
+        {
             self.trusted_archives.push(key);
             self.trusted_archives.truncate(200);
         }
@@ -606,5 +613,16 @@ mod risk_visibility_tests {
         policy.warn_dangerous_extensions = false;
         assert!(!is_risk_visible(RiskLevel::Critical, &double_ext, &policy));
         assert!(is_risk_visible(RiskLevel::Critical, &rtlo_exe, &policy));
+    }
+
+    #[test]
+    fn trailing_dot_or_space_blocked() {
+        let policy = SecurityPolicy::default();
+        let root = Path::new("dest");
+        assert!(sanitize_archive_path("evil.exe ", root, &policy).is_err());
+        assert!(sanitize_archive_path("evil.exe.", root, &policy).is_err());
+        assert!(sanitize_archive_path("dir./file.txt", root, &policy).is_err());
+        assert!(sanitize_archive_path("dir /file.txt", root, &policy).is_err());
+        assert!(sanitize_archive_path("normal/file.txt", root, &policy).is_ok());
     }
 }

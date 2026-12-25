@@ -21,10 +21,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
-fn open_decompressed_stream(
-    path: &Path,
-    format: ArchiveFormat,
-) -> HyperResult<Box<dyn Read>> {
+fn open_decompressed_stream(path: &Path, format: ArchiveFormat) -> HyperResult<Box<dyn Read>> {
     let mv = MultiVolumeReader::open(path)?;
     let buf = BufReader::with_capacity(256 * 1024, mv);
     match format {
@@ -44,7 +41,9 @@ fn open_decompressed_stream(
         ArchiveFormat::TarBr | ArchiveFormat::Br => {
             Ok(Box::new(brotli::Decompressor::new(buf, 64 * 1024)))
         }
-        ArchiveFormat::Lz4 => Ok(Box::new(lz4_flex::frame::FrameDecoder::new(buf))),
+        ArchiveFormat::TarLz4 | ArchiveFormat::Lz4 => {
+            Ok(Box::new(lz4_flex::frame::FrameDecoder::new(buf)))
+        }
         other => Err(HyperError::UnsupportedFormat(format!(
             "{:?} is not a tar/stream format",
             other
@@ -74,6 +73,7 @@ pub fn is_tar_family(fmt: ArchiveFormat) -> bool {
             | ArchiveFormat::TarXz
             | ArchiveFormat::TarBz2
             | ArchiveFormat::TarBr
+            | ArchiveFormat::TarLz4
     )
 }
 
@@ -228,19 +228,16 @@ pub fn create_tar_or_stream(
         CompressionPreset::Custom => 6,
     });
 
-    let threads = opts
-        .threads
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        }) as u32;
+    let threads = opts.threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    }) as u32;
 
     if is_single_stream_format(format) {
-        let first_file = files
-            .iter()
-            .find(|f| !f.is_dir)
-            .ok_or_else(|| HyperError::InvalidArgument("No input file for single-stream compression".into()))?;
+        let first_file = files.iter().find(|f| !f.is_dir).ok_or_else(|| {
+            HyperError::InvalidArgument("No input file for single-stream compression".into())
+        })?;
         let mut src = crate::progress::ProgressReader::new(
             File::open(&first_file.disk_path)?,
             progress,
@@ -421,7 +418,9 @@ impl<W: Write> StreamEncoder<W> {
                 inner.flush()?;
             }
             Self::Lz4(w) => {
-                let mut inner = w.finish().map_err(|e| HyperError::Codec(format!("LZ4 finish failed: {e}")))?;
+                let mut inner = w
+                    .finish()
+                    .map_err(|e| HyperError::Codec(format!("LZ4 finish failed: {e}")))?;
                 inner.flush()?;
             }
             Self::Brotli(mut w) => {
@@ -468,17 +467,14 @@ fn make_stream_encoder<W: Write>(
                 bzip2::Compression::new(lv),
             )))
         }
-        ArchiveFormat::Lz4 => {
-            Ok(StreamEncoder::Lz4(lz4_flex::frame::FrameEncoder::new(writer)))
-        }
+        ArchiveFormat::TarLz4 | ArchiveFormat::Lz4 => Ok(StreamEncoder::Lz4(
+            lz4_flex::frame::FrameEncoder::new(writer),
+        )),
         ArchiveFormat::TarBr | ArchiveFormat::Br => {
             let quality = level.clamp(0, 11) as u32;
-            Ok(StreamEncoder::Brotli(Box::new(brotli::CompressorWriter::new(
-                writer,
-                64 * 1024,
-                quality,
-                22,
-            ))))
+            Ok(StreamEncoder::Brotli(Box::new(
+                brotli::CompressorWriter::new(writer, 64 * 1024, quality, 22),
+            )))
         }
         other => Err(HyperError::UnsupportedFormat(format!(
             "Cannot write stream format {:?}",
@@ -523,7 +519,9 @@ pub fn extract_tar_or_stream(
         let mut out_file = File::create(&out_path)?;
         let mut buf = vec![0u8; 256 * 1024];
         let mut total = 0u64;
-        let compressed_size = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+        let compressed_size = std::fs::metadata(archive_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         loop {
             cancel.check()?;
             let n = stream.read(&mut buf)?;
@@ -572,7 +570,9 @@ pub fn extract_tar_or_stream(
             Ok(i) => i,
             Err(e) => {
                 if opts.fault_policy == FaultPolicy::Strict {
-                    return Err(HyperError::CorruptedArchive(format!("TAR entry error: {e}")));
+                    return Err(HyperError::CorruptedArchive(format!(
+                        "TAR entry error: {e}"
+                    )));
                 }
                 skipped_corrupt.push(CorruptEntryReport {
                     entry_path: format!("<tar entry #{idx}>"),
@@ -742,7 +742,8 @@ pub fn test_tar_or_stream(
                     match item_res {
                         Ok(mut item) => {
                             let name = decode_filename(&item.path_bytes(), opts.encoding, None);
-                            if let Err(e) = sanitize_archive_path(&name, dummy_root, &opts.security) {
+                            if let Err(e) = sanitize_archive_path(&name, dummy_root, &opts.security)
+                            {
                                 security_alerts.push(e.to_string());
                             }
                             if item.header().entry_type().is_symlink()
@@ -757,9 +758,11 @@ pub fn test_tar_or_stream(
                                     }
                                 }
                             }
-                            if let Err(e) =
-                                guard.check_entry_header(&name, 0, item.header().size().unwrap_or(0))
-                            {
+                            if let Err(e) = guard.check_entry_header(
+                                &name,
+                                0,
+                                item.header().size().unwrap_or(0),
+                            ) {
                                 security_alerts.push(e.to_string());
                             }
                             if let Err(e) = std::io::copy(&mut item, &mut std::io::sink()) {
@@ -795,6 +798,7 @@ pub fn test_tar_or_stream(
         format,
         ok: corrupted.is_empty() && security_alerts.is_empty(),
         checked_entries: checked,
+        skipped_entries: 0,
         corrupted_entries: corrupted,
         security_alerts,
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -809,15 +813,17 @@ pub fn modify_tar(
     delete_paths: &[String],
     opts: &CompressOptions,
     cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
 ) -> HyperResult<()> {
     let tmp_dir = tempfile::tempdir()?;
+    let extract_prog = crate::progress::scale_progress(progress, "modify", 0.0, 50.0);
     extract_tar_or_stream(
         archive_path,
         format,
         tmp_dir.path(),
         &ExtractOptions::default(),
         cancel,
-        None,
+        extract_prog.as_ref(),
     )?;
 
     let delete_set: HashSet<String> = delete_paths
@@ -826,7 +832,12 @@ pub fn modify_tar(
         .collect();
     let replace_set: HashSet<String> = add_files
         .iter()
-        .map(|f| f.archive_path.replace('\\', "/").trim_matches('/').to_string())
+        .map(|f| {
+            f.archive_path
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string()
+        })
         .collect();
 
     let mut rebuilt = Vec::new();
@@ -855,7 +866,113 @@ pub fn modify_tar(
     rebuilt.extend_from_slice(add_files);
 
     let tmp_out = archive_path.with_extension("tar.hzip_tmp");
-    create_tar_or_stream(&tmp_out, format, &rebuilt, opts, cancel, None)?;
+    let create_prog = crate::progress::scale_progress(progress, "modify", 50.0, 50.0);
+    create_tar_or_stream(
+        &tmp_out,
+        format,
+        &rebuilt,
+        opts,
+        cancel,
+        create_prog.as_ref(),
+    )?;
     std::fs::rename(&tmp_out, archive_path)?;
+    Ok(())
+}
+
+/// Rename a single file or directory entry inside a `.tar` / `.tar.*` archive.
+pub fn rename_tar_entry(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    old_path: &str,
+    new_path: &str,
+    opts: &CompressOptions,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<()> {
+    rename_tar_entries(
+        archive_path,
+        format,
+        &[(old_path.to_string(), new_path.to_string())],
+        opts,
+        cancel,
+        progress,
+    )
+}
+
+/// Rename and/or move multiple entries inside a `.tar` / `.tar.*` archive in one rebuild pass.
+pub fn rename_tar_entries(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    mappings: &[(String, String)],
+    opts: &CompressOptions,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<()> {
+    let rules: Vec<(String, String)> = mappings
+        .iter()
+        .map(|(o, n)| {
+            (
+                o.replace('\\', "/").trim_matches('/').to_string(),
+                n.replace('\\', "/").trim_matches('/').to_string(),
+            )
+        })
+        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && o != n)
+        .collect();
+    if rules.is_empty() {
+        return Ok(());
+    }
+
+    let tmp_dir = tempfile::tempdir()?;
+    let extract_prog = crate::progress::scale_progress(progress, "rename", 0.0, 50.0);
+    extract_tar_or_stream(
+        archive_path,
+        format,
+        tmp_dir.path(),
+        &ExtractOptions::default(),
+        cancel,
+        extract_prog.as_ref(),
+    )?;
+
+    crate::formats::apply_extracted_renames(tmp_dir.path(), &rules)?;
+
+    let mut rebuilt = Vec::new();
+    for entry in walkdir::WalkDir::new(tmp_dir.path()).into_iter().flatten() {
+        cancel.check()?;
+        if entry.path() == tmp_dir.path() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(tmp_dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = entry.metadata()?;
+        rebuilt.push(InputFile {
+            disk_path: entry.path().to_path_buf(),
+            archive_path: rel,
+            size: if meta.is_file() { meta.len() } else { 0 },
+            is_dir: meta.is_dir(),
+        });
+    }
+
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp_out = tempfile::NamedTempFile::new_in(parent)?;
+    let create_prog = crate::progress::scale_progress(progress, "rename", 50.0, 50.0);
+    create_tar_or_stream(
+        tmp_out.path(),
+        format,
+        &rebuilt,
+        opts,
+        cancel,
+        create_prog.as_ref(),
+    )?;
+    tmp_out.flush()?;
+    tmp_out
+        .persist(archive_path)
+        .map_err(|e| HyperError::Io(e.error))?;
     Ok(())
 }

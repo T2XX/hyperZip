@@ -2,7 +2,12 @@
 //! - `.msi` / `.msp` / `.mst` / `.cfb` (OLE Compound File Binary via pure-Rust `cfb`,
 //!   plus automatic inspection of embedded `MSCF` CAB streams!)
 //! - `.exe` SFX self-extracting executables (7z / RAR4 / RAR5 / ZIP overlay detection & extraction)
-//!   and NSIS installer signature detection.
+//! - NSIS installers: per-file directory tree reconstruction from script bytecode
+//!   (`EW_EXTRACTFILE` + `SetOutPath`), string tables (Unicode/ANSI), solid and non-solid
+//!   LZMA / Zlib / BZip2 / Deflate payloads, with raw block dump fallback.
+//! - Inno Setup installers: per-file directory tree reconstruction from `[Files]` / `[Dirs]`
+//!   tables and chunk location tables (Stored / Zlib / LZMA1 / LZMA2 / BZip2 payloads with
+//!   checksum verification), with raw payload fallback.
 
 use crate::encoding::EncodingChoice;
 use crate::error::{HyperError, HyperResult};
@@ -21,9 +26,9 @@ use std::time::Instant;
 // ================================ MSI / OLE Compound File (CFB) ================================
 
 /// Decode a Windows Installer compressed stream name (Base64-like 6-bit encoding in UTF-16).
-fn decode_msi_stream_name(raw: &str) -> String {
+pub(super) fn decode_msi_stream_name(raw: &str) -> String {
     let mut out = String::new();
-    let mut chars = raw.chars();
+    let chars = raw.chars();
     let decode_char = |c: char| -> Option<u32> {
         let code = c as u32;
         if (0x3800..0x4800).contains(&code) {
@@ -35,7 +40,7 @@ fn decode_msi_stream_name(raw: &str) -> String {
         }
     };
     const TABLE: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
-    while let Some(c) = chars.next() {
+    for c in chars {
         let code = c as u32;
         if code == 0x4840 {
             out.push('!');
@@ -64,6 +69,9 @@ fn decode_msi_stream_name(raw: &str) -> String {
 
 pub fn list_msi(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    if let Some(result) = super::msi::try_list_msi(path, archive_size)? {
+        return Ok(result);
+    }
     let f = File::open(path)?;
     let mut comp = cfb::CompoundFile::open(f)
         .map_err(|e| HyperError::CorruptedArchive(format!("Invalid OLE/MSI file: {e}")))?;
@@ -201,7 +209,10 @@ pub fn list_msi(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
         total_uncompressed,
         total_compressed: archive_size,
         has_encrypted_entries: false,
-        comment: Some("Windows Installer / OLE Compound File (embedded CAB file tree reconstructed)".to_string()),
+        comment: Some(
+            "Windows Installer / OLE Compound File (embedded CAB file tree reconstructed)"
+                .to_string(),
+        ),
         detected_encoding: "UTF-16 / MSI".to_string(),
         is_split: false,
         volume_count: 1,
@@ -216,6 +227,10 @@ pub fn extract_msi(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
+    if let Some(report) = super::msi::try_extract_msi(path, dest_root, opts, cancel)? {
+        return Ok(report);
+    }
+
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
     let selected_set: HashSet<String> = opts
@@ -332,7 +347,9 @@ pub fn extract_msi(
                     }
                 }
             } else {
-                warnings.push(format!("Embedded CAB '{entry_name}' saved raw (unpack failed)"));
+                warnings.push(format!(
+                    "Embedded CAB '{entry_name}' saved raw (unpack failed)"
+                ));
             }
         }
     }
@@ -355,6 +372,9 @@ pub fn read_msi_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
+    if let Some(bytes) = super::msi::try_read_msi_entry_bytes(path, entry_path, max_bytes)? {
+        return Ok(bytes);
+    }
     let target = entry_path.replace('\\', "/").trim_matches('/').to_string();
 
     // Virtual reconstructed tree: `[MSI-Contents]/<cab_stem>/<file_name>` -> read that
@@ -510,12 +530,10 @@ fn inflate_zlib_stream(data: &[u8], max_out: u64) -> HyperResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Build a synthetic entry list for NSIS/Inno installers.
-///
-/// Full per-file reconstruction of NSIS/Inno internal headers is out of scope; we expose the
-/// decompressed header block (which contains the script/filename strings) plus a single
-/// `payload.bin` representing the compressed file data, so users can browse and recover
-/// embedded content.
+/// Build a synthetic fallback entry list for non-standard or synthetic NSIS/Inno stubs
+/// that could not be parsed by the internal file-table reconstructors. We expose the
+/// decompressed header block plus a `payload.bin` for the stored data block so embedded
+/// content remains browsable and recoverable.
 fn installer_info(
     path: &Path,
     archive_size: u64,
@@ -540,6 +558,9 @@ fn installer_info(
 
 pub fn list_nsis(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    if let Some(result) = super::nsis_tree::try_list_nsis(path, archive_size)? {
+        return Ok(result);
+    }
     let magic_off = detect_nsis_payload(path)
         .ok_or_else(|| HyperError::UnsupportedFormat("Not an NSIS installer".into()))?;
 
@@ -596,7 +617,12 @@ pub fn list_nsis(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     });
 
     let total: u64 = entries.iter().map(|e| e.size).sum();
-    let mut info = installer_info(path, archive_size, ArchiveFormat::Nsis, "NSIS Installer (Nullsoft)");
+    let mut info = installer_info(
+        path,
+        archive_size,
+        ArchiveFormat::Nsis,
+        "NSIS Installer (Nullsoft)",
+    );
     info.entry_count = entries.len();
     info.total_uncompressed = total;
     Ok((info, entries))
@@ -604,6 +630,9 @@ pub fn list_nsis(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
 
 pub fn list_inno(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
     let archive_size = std::fs::metadata(path)?.len();
+    if let Some(result) = super::inno_tree::try_list_inno(path, archive_size)? {
+        return Ok(result);
+    }
     let block_off = detect_inno_payload(path)
         .ok_or_else(|| HyperError::UnsupportedFormat("Not an Inno Setup installer".into()))?;
 
@@ -648,11 +677,18 @@ pub fn list_inno(path: &Path) -> HyperResult<(ArchiveInfo, Vec<ArchiveEntry>)> {
         crc32: None,
         encrypted: false,
         method: "Inno-raw-payload".to_string(),
-        comment: Some(format!("Inno Setup compressed block at offset 0x{block_off:x}")),
+        comment: Some(format!(
+            "Inno Setup compressed block at offset 0x{block_off:x}"
+        )),
     });
 
     let total: u64 = entries.iter().map(|e| e.size).sum();
-    let mut info = installer_info(path, archive_size, ArchiveFormat::Inno, "Inno Setup Installer");
+    let mut info = installer_info(
+        path,
+        archive_size,
+        ArchiveFormat::Inno,
+        "Inno Setup Installer",
+    );
     info.entry_count = entries.len();
     info.total_uncompressed = total;
     Ok((info, entries))
@@ -697,6 +733,9 @@ pub fn extract_nsis(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
+    if let Some(report) = super::nsis_tree::try_extract_nsis(path, dest_root, opts, cancel)? {
+        return Ok(report);
+    }
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
     let magic_off = detect_nsis_payload(path)
@@ -712,8 +751,16 @@ pub fn extract_nsis(
     let mut total_bytes = 0u64;
 
     let candidates = [
-        ("nsis_header.bin".to_string(), header_off, "NSIS-zlib-header".to_string()),
-        ("nsis_payload.bin".to_string(), header_off, "NSIS-raw-payload".to_string()),
+        (
+            "nsis_header.bin".to_string(),
+            header_off,
+            "NSIS-zlib-header".to_string(),
+        ),
+        (
+            "nsis_payload.bin".to_string(),
+            header_off,
+            "NSIS-raw-payload".to_string(),
+        ),
     ];
     for (name, off, method) in candidates {
         cancel.check()?;
@@ -734,11 +781,11 @@ pub fn extract_nsis(
         total_bytes,
         skipped_corrupt: Vec::new(),
         warnings: vec![
-            "NSIS per-file reconstruction is experimental; header/payload blocks dumped.".into()
+            "NSIS per-file reconstruction is experimental; header/payload blocks dumped.".into(),
         ],
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
-            skipped_existing: 0,
+        skipped_existing: 0,
     })
 }
 
@@ -748,6 +795,9 @@ pub fn extract_inno(
     opts: &ExtractOptions,
     cancel: &CancelToken,
 ) -> HyperResult<ExtractReport> {
+    if let Some(report) = super::inno_tree::try_extract_inno(path, dest_root, opts, cancel)? {
+        return Ok(report);
+    }
     let start = Instant::now();
     std::fs::create_dir_all(dest_root)?;
     let block_off = detect_inno_payload(path)
@@ -762,8 +812,16 @@ pub fn extract_inno(
     let mut total_bytes = 0u64;
 
     let candidates = [
-        ("inno_header.bin".to_string(), block_off, "Inno-zlb-header".to_string()),
-        ("inno_payload.bin".to_string(), block_off, "Inno-raw-payload".to_string()),
+        (
+            "inno_header.bin".to_string(),
+            block_off,
+            "Inno-zlb-header".to_string(),
+        ),
+        (
+            "inno_payload.bin".to_string(),
+            block_off,
+            "Inno-raw-payload".to_string(),
+        ),
     ];
     for (name, off, method) in candidates {
         cancel.check()?;
@@ -784,11 +842,12 @@ pub fn extract_inno(
         total_bytes,
         skipped_corrupt: Vec::new(),
         warnings: vec![
-            "Inno Setup per-file reconstruction is experimental; header/payload blocks dumped.".into()
+            "Inno Setup per-file reconstruction is experimental; header/payload blocks dumped."
+                .into(),
         ],
         elapsed_ms: start.elapsed().as_millis() as u64,
         smart_subfolder_created: false,
-            skipped_existing: 0,
+        skipped_existing: 0,
     })
 }
 
@@ -797,6 +856,9 @@ pub fn read_nsis_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
+    if let Some(bytes) = super::nsis_tree::try_read_nsis_entry_bytes(path, entry_path, max_bytes)? {
+        return Ok(bytes);
+    }
     let magic_off = detect_nsis_payload(path)
         .ok_or_else(|| HyperError::UnsupportedFormat("Not an NSIS installer".into()))?;
     let header_off = magic_off + 16;
@@ -823,6 +885,9 @@ pub fn read_inno_entry_bytes(
     entry_path: &str,
     max_bytes: usize,
 ) -> HyperResult<Vec<u8>> {
+    if let Some(bytes) = super::inno_tree::try_read_inno_entry_bytes(path, entry_path, max_bytes)? {
+        return Ok(bytes);
+    }
     let block_off = detect_inno_payload(path)
         .ok_or_else(|| HyperError::UnsupportedFormat("Not an Inno Setup installer".into()))?;
     let norm_raw = entry_path.replace('\\', "/");
@@ -896,10 +961,11 @@ pub fn detect_sfx_payload(path: &Path) -> Option<(SfxKind, u64)> {
         if pos >= 64 {
             let tail_len = file_len.min(65558) as usize;
             let mut tail = vec![0u8; tail_len];
-            if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() && f.read_exact(&mut tail).is_ok() {
-                if find_bytes(&tail, b"PK\x05\x06").is_some() {
-                    return Some((SfxKind::Zip, pos as u64));
-                }
+            if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok()
+                && f.read_exact(&mut tail).is_ok()
+                && find_bytes(&tail, b"PK\x05\x06").is_some()
+            {
+                return Some((SfxKind::Zip, pos as u64));
             }
         }
     }
@@ -914,7 +980,11 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn materialize_sfx_slice(path: &Path, offset: u64, ext: &str) -> HyperResult<tempfile::NamedTempFile> {
+fn materialize_sfx_slice(
+    path: &Path,
+    offset: u64,
+    ext: &str,
+) -> HyperResult<tempfile::NamedTempFile> {
     let mut src = File::open(path)?;
     src.seek(SeekFrom::Start(offset))?;
     let mut tmp = tempfile::Builder::new()
