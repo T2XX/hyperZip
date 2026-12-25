@@ -5,6 +5,10 @@
 //! - Password Vault silent auto-unlock, Zip Slip / Zip Bomb protection, add/delete modification
 
 use crate::error::{HyperError, HyperResult};
+use crate::scheduler::{
+    build_hybrid_thread_pool, flush_buffered_writes, BufferedExtractFile,
+    PARALLEL_WRITE_BATCH_BYTES, PARALLEL_WRITE_BATCH_FILES, PARALLEL_WRITE_MAX_FILE_BYTES,
+};
 use crate::security::{sanitize_archive_path, ZipBombGuard};
 use crate::smart::{cluster_files_for_solid, InputFile};
 use crate::split::MultiVolumeReader;
@@ -24,7 +28,9 @@ use sevenz_rust2::{
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 fn open_7z_reader(
@@ -118,7 +124,7 @@ pub fn list_7z(path: &Path, passwords: &[String]) -> HyperResult<(ArchiveInfo, V
 }
 
 /// Build `sevenz-rust2` encoder method pipeline (codec + optional AES-256 encryption).
-fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
+fn build_7z_methods(opts: &CompressOptions, cancel: &CancelToken) -> Vec<EncoderConfiguration> {
     let threads = opts
         .threads
         .unwrap_or_else(|| {
@@ -177,6 +183,7 @@ fn build_7z_methods(opts: &CompressOptions) -> Vec<EncoderConfiguration> {
                 CompressionPreset::Custom => opts.level.unwrap_or(6).clamp(0, 9) as u32,
             };
             let mut lz2 = Lzma2Options::from_level_mt(lv, threads, chunk_bytes);
+            lz2.set_cancellation(cancel.flag());
             if let Some(dict_mb) = opts.dict_size_mb {
                 lz2.set_dictionary_size(
                     dict_mb
@@ -230,7 +237,24 @@ pub fn create_7z(
     let mut writer = ArchiveWriter::create(output_path)
         .map_err(|e| HyperError::Codec(format!("7z create failed: {e}")))?;
 
-    let methods = build_7z_methods(opts);
+    struct CancelReader<R> {
+        inner: R,
+        cancel: CancelToken,
+    }
+
+    impl<R: Read> Read for CancelReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.cancel.is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    let methods = build_7z_methods(opts, cancel);
     writer.set_content_methods(methods);
     if opts.encrypt_headers && opts.password.as_deref().is_some_and(|p| !p.is_empty()) {
         writer.set_encrypt_header(true);
@@ -248,9 +272,18 @@ pub fn create_7z(
 
         struct LazySolidReader {
             path: std::path::PathBuf,
+            arc_name: String,
             file: Option<File>,
             done: bool,
             cancel: CancelToken,
+            block_read: Arc<AtomicU64>,
+            block_base_bytes: u64,
+            entries_base: usize,
+            total_entries: usize,
+            total_bytes: u64,
+            start: Instant,
+            last_emit: Arc<Mutex<Option<Instant>>>,
+            progress: Option<ProgressCallback>,
         }
 
         impl Read for LazySolidReader {
@@ -265,12 +298,53 @@ pub fn create_7z(
                     ));
                 }
                 if self.file.is_none() {
-                    self.file = Some(File::open(&self.path)?);
+                    self.file = Some(hyperzip_win::fs_io::open_sequential_read(&self.path)?);
                 }
                 let n = self.file.as_mut().unwrap().read(buf)?;
                 if n == 0 {
                     self.file = None;
                     self.done = true;
+                } else if let Some(cb) = &self.progress {
+                    let read_in_block =
+                        self.block_read.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    let now = Instant::now();
+                    let mut emit_now = false;
+                    {
+                        let mut guard = self.last_emit.lock().unwrap();
+                        let due = match *guard {
+                            None => true,
+                            Some(t) => {
+                                now.duration_since(t) >= crate::progress::PROGRESS_EMIT_INTERVAL
+                            }
+                        };
+                        if due {
+                            *guard = Some(now);
+                            emit_now = true;
+                        }
+                    }
+                    if emit_now {
+                        let processed_bytes = self.block_base_bytes.saturating_add(read_in_block);
+                        let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
+                        cb(ProgressEvent {
+                            stage: "compress-7z".to_string(),
+                            current_item: self.arc_name.clone(),
+                            processed_entries: self.entries_base.min(self.total_entries),
+                            total_entries: self.total_entries,
+                            processed_bytes,
+                            total_bytes: self.total_bytes,
+                            speed_bytes_per_sec: (processed_bytes as f64) / elapsed,
+                            percent: if self.total_bytes > 0 {
+                                (processed_bytes as f32 / self.total_bytes as f32 * 100.0)
+                                    .min(100.0)
+                            } else {
+                                (self.entries_base as f32 / self.total_entries.max(1) as f32
+                                    * 100.0)
+                                    .min(100.0)
+                            },
+                            current_volume: 0,
+                            total_volumes: 0,
+                        });
+                    }
                 }
                 Ok(n)
             }
@@ -279,6 +353,8 @@ pub fn create_7z(
         let mut block_entries: Vec<SzEntry> = Vec::new();
         let mut block_readers: Vec<SourceReader<LazySolidReader>> = Vec::new();
         let mut block_bytes = 0u64;
+        let mut block_read = Arc::new(AtomicU64::new(0));
+        let mut block_last_emit = Arc::new(Mutex::new(None::<Instant>));
         let mut entries_done = 0usize;
 
         let flush_block = |writer: &mut ArchiveWriter<File>,
@@ -364,6 +440,8 @@ pub fn create_7z(
                         &mut processed_bytes,
                         &mut entries_done,
                     )?;
+                    block_read = Arc::new(AtomicU64::new(0));
+                    block_last_emit = Arc::new(Mutex::new(None::<Instant>));
                 }
                 let mut entry = if opts.privacy_mode {
                     SzEntry::new_file(&arc_name)
@@ -379,9 +457,18 @@ pub fn create_7z(
                 block_entries.push(entry);
                 block_readers.push(SourceReader::new(LazySolidReader {
                     path: item.disk_path.clone(),
+                    arc_name: arc_name.clone(),
                     file: None,
                     done: false,
                     cancel: cancel.clone(),
+                    block_read: Arc::clone(&block_read),
+                    block_base_bytes: processed_bytes,
+                    entries_base: entries_done,
+                    total_entries,
+                    total_bytes,
+                    start,
+                    last_emit: Arc::clone(&block_last_emit),
+                    progress: progress.cloned(),
                 }));
                 block_bytes = block_bytes.saturating_add(item.size);
             }
@@ -423,11 +510,14 @@ pub fn create_7z(
                     entry.has_access_date = false;
                     entry.has_windows_attributes = false;
                 }
-                let file = File::open(&item.disk_path)?;
+                let file = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
                 // Throttled streaming progress: a single huge file would otherwise
                 // emit its progress event only after the whole entry is compressed.
                 let reader = crate::progress::ProgressReader::new(
-                    file,
+                    CancelReader {
+                        inner: file,
+                        cancel: cancel.clone(),
+                    },
                     progress,
                     "compress-7z",
                     &arc_name,
@@ -439,7 +529,13 @@ pub fn create_7z(
                 );
                 writer
                     .push_archive_entry(entry, Some(reader))
-                    .map_err(|e| HyperError::Codec(format!("7z add file failed: {e}")))?;
+                    .map_err(|e| {
+                        if cancel.is_cancelled() {
+                            HyperError::Cancelled
+                        } else {
+                            HyperError::Codec(format!("7z add file failed: {e}"))
+                        }
+                    })?;
                 processed_bytes += item.size;
             }
 
@@ -513,6 +609,28 @@ pub fn extract_7z(
         .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
         .collect();
 
+    // Pre-create every output directory once (deduplicated) from the 7z header so the
+    // streaming extraction loop skips repeated NTFS directory lookups per file.
+    let precreate_dirs: Vec<PathBuf> = reader
+        .archive()
+        .files
+        .iter()
+        .filter_map(|f| {
+            let name = f.name().replace('\\', "/");
+            let trimmed = name.trim_matches('/');
+            if trimmed.is_empty() || (!selected_set.is_empty() && !selected_set.contains(trimmed)) {
+                return None;
+            }
+            let out = sanitize_archive_path(&name, dest_root, &opts.security).ok()?;
+            if f.is_directory() {
+                Some(out)
+            } else {
+                out.parent().map(Path::to_path_buf)
+            }
+        })
+        .collect();
+    let _ = hyperzip_win::fs_io::precreate_directories(precreate_dirs);
+
     let guard = ZipBombGuard::new(opts.security.clone());
     let policy = OverwritePolicy::from_options(opts);
     let mut extracted_files = 0usize;
@@ -522,6 +640,9 @@ pub fn extract_7z(
     let mut processed_entries = 0usize;
     let mut skipped_corrupt: Vec<CorruptEntryReport> = Vec::new();
     let mut fatal_err: Option<HyperError> = None;
+    let write_pool = build_hybrid_thread_pool(opts.threads, opts.core_mode)?;
+    let mut write_batch: Vec<BufferedExtractFile> = Vec::new();
+    let mut write_batch_bytes = 0usize;
 
     let loop_res = reader.for_each_entries(|entry, data_reader| {
         if cancel.is_cancelled() {
@@ -567,14 +688,23 @@ pub fn extract_7z(
             return Ok(true);
         };
 
-        let mut out_file =
+        let buffered = entry.size() <= PARALLEL_WRITE_MAX_FILE_BYTES;
+        let mut out_file = if buffered {
+            None
+        } else {
             match hyperzip_win::fs_io::create_preallocated_file(&out_path, entry.size()) {
-                Ok(f) => f,
+                Ok(f) => Some(f),
                 Err(e) => {
                     fatal_err = Some(HyperError::Io(e));
                     return Ok(false);
                 }
-            };
+            }
+        };
+        let mut data_buf: Vec<u8> = if buffered {
+            Vec::with_capacity(entry.size() as usize)
+        } else {
+            Vec::new()
+        };
 
         let mut buf = [0u8; 64 * 1024];
         let mut entry_written = 0u64;
@@ -591,9 +721,13 @@ pub fn extract_7z(
                         fatal_err = Some(e);
                         return Ok(false);
                     }
-                    if let Err(e) = out_file.write_all(&buf[..n]) {
-                        fatal_err = Some(HyperError::Io(e));
-                        return Ok(false);
+                    if let Some(out_file) = out_file.as_mut() {
+                        if let Err(e) = out_file.write_all(&buf[..n]) {
+                            fatal_err = Some(HyperError::Io(e));
+                            return Ok(false);
+                        }
+                    } else {
+                        data_buf.extend_from_slice(&buf[..n]);
                     }
                 }
                 Err(e) => {
@@ -612,6 +746,24 @@ pub fn extract_7z(
                         return Ok(true);
                     }
                 }
+            }
+        }
+
+        if buffered {
+            write_batch_bytes += data_buf.len();
+            write_batch.push(BufferedExtractFile {
+                path: out_path,
+                size: entry_written,
+                data: data_buf,
+            });
+            if write_batch.len() >= PARALLEL_WRITE_BATCH_FILES
+                || write_batch_bytes >= PARALLEL_WRITE_BATCH_BYTES
+            {
+                if let Err(e) = flush_buffered_writes(&write_pool, &mut write_batch) {
+                    fatal_err = Some(e);
+                    return Ok(false);
+                }
+                write_batch_bytes = 0;
             }
         }
 
@@ -658,6 +810,7 @@ pub fn extract_7z(
     if let Some(err) = fatal_err {
         return Err(err);
     }
+    flush_buffered_writes(&write_pool, &mut write_batch)?;
     if let Err(e) = loop_res {
         let msg = e.to_string();
         if msg.to_ascii_lowercase().contains("password") {

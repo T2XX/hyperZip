@@ -185,6 +185,20 @@ pub fn cluster_files_for_solid(files: &mut [InputFile]) {
                     .to_ascii_lowercase();
                 ext_a.cmp(&ext_b)
             })
+            .then_with(|| {
+                // Group similar base names together (e.g. chunk.001, chunk.002 across dirs)
+                let name_a = a
+                    .archive_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&a.archive_path);
+                let name_b = b
+                    .archive_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&b.archive_path);
+                name_a.cmp(name_b)
+            })
             .then_with(|| a.archive_path.cmp(&b.archive_path))
     });
 }

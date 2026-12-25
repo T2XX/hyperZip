@@ -598,7 +598,8 @@ impl HyperZipApp {
                         ui.checkbox(
                             &mut self.comp_zip_mt_parallel,
                             tr(lang, Msg::LabelZipParallel),
-                        );
+                        )
+                        .on_hover_text(tr(lang, Msg::ZipParallelTip));
 
                         ui.add_space(4.0);
                         ui.label(
@@ -686,8 +687,18 @@ impl HyperZipApp {
                     );
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        let gen_w = 216.0;
-                        let inp_w = (ui.available_width() - gen_w - 8.0).max(160.0);
+                        let spacing = ui.spacing().item_spacing.x;
+                        let gen_label = tr(lang, Msg::BtnGenerateRandomPassword);
+                        let phrase_label = tr(lang, Msg::BtnGeneratePassphrase);
+                        let gen_w = theme::btn_width(ui, &theme::Btn::new(gen_label).small());
+                        let phrase_w = theme::btn_width(ui, &theme::Btn::new(phrase_label).small());
+                        let avail = ui.available_width();
+                        let fit_beside = avail >= gen_w + phrase_w + spacing * 2.0 + 140.0;
+                        let inp_w = if fit_beside {
+                            (avail - gen_w - phrase_w - spacing * 2.0).max(140.0)
+                        } else {
+                            avail
+                        };
                         let pwd_resp = ui.add(
                             theme::text_input(&mut self.comp_password)
                                 .password(!self.comp_show_password)
@@ -697,32 +708,34 @@ impl HyperZipApp {
                         // 输入框内右侧的显示/隐藏眼睛按钮（对齐标准版 hz-password-toggle）
                         let rect = pwd_resp.rect;
                         let eye_rect = egui::Rect::from_min_size(
-                            egui::pos2(rect.right() - 26.0, rect.center().y - 11.0),
+                            egui::pos2(rect.right() - 28.0, rect.center().y - 11.0),
                             egui::vec2(22.0, 22.0),
                         );
+                        let eye_resp = ui
+                            .interact(eye_rect, ui.id().with("comp_pwd_eye"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         let eye_label = if self.comp_show_password {
                             "🙈"
                         } else {
                             "👁"
                         };
-                        if ui
-                            .put(
-                                eye_rect,
-                                egui::Button::new(RichText::new(eye_label).size(13.0))
-                                    .fill(Color32::TRANSPARENT)
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
+                        ui.painter().text(
+                            eye_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            eye_label,
+                            egui::FontId::proportional(13.0),
+                            if eye_resp.hovered() {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if eye_resp.clicked() {
                             self.comp_show_password = !self.comp_show_password;
                         }
-                        if theme::btn(
-                            ui,
-                            &pal,
-                            theme::Btn::new(tr(lang, Msg::BtnGenerateRandomPassword)).small(),
-                        )
-                        .on_hover_text(tr(lang, Msg::BtnGenerateRandomPasswordTip))
-                        .clicked()
+                        if theme::btn(ui, &pal, theme::Btn::new(gen_label).small())
+                            .on_hover_text(tr(lang, Msg::BtnGenerateRandomPasswordTip))
+                            .clicked()
                         {
                             let pw = hyperzip_core::password::generate_strong_password(
                                 &hyperzip_core::password::PasswordGenOptions::default(),
@@ -734,13 +747,9 @@ impl HyperZipApp {
                                 tr(lang, Msg::RandomPasswordGeneratedCopied).to_string();
                             self.status_is_error = false;
                         }
-                        if theme::btn(
-                            ui,
-                            &pal,
-                            theme::Btn::new(tr(lang, Msg::BtnGeneratePassphrase)).small(),
-                        )
-                        .on_hover_text(tr(lang, Msg::BtnGeneratePassphraseTip))
-                        .clicked()
+                        if theme::btn(ui, &pal, theme::Btn::new(phrase_label).small())
+                            .on_hover_text(tr(lang, Msg::BtnGeneratePassphraseTip))
+                            .clicked()
                         {
                             let pw = hyperzip_core::password::generate_strong_passphrase(
                                 &hyperzip_core::password::PassphraseOptions {

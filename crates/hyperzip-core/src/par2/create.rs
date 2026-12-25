@@ -1,4 +1,7 @@
-use super::gf::{gf_factor, gf_tables, input_constants, xor_mul_slice};
+use super::gf::{
+    fill_factor_table, gf_factor, gf_tables, input_constants, xor_mul_slice, GfTables,
+    FACTOR_TABLE_U32S,
+};
 use super::md5::{md5_bytes, Md5};
 use super::packet::{
     build_packet, creator_packet, pad4, write_packets, MAX_INPUT_SLICES, MAX_RECOVERY_SLICES,
@@ -24,6 +27,8 @@ pub struct Par2CreateOptions {
     pub block_size: Option<u64>,
     /// Explicit number of recovery slices (overrides `redundancy_percent`).
     pub recovery_block_count: Option<u32>,
+    /// Use D3D12 compute shader acceleration when available (default true).
+    pub use_gpu: bool,
 }
 
 impl Default for Par2CreateOptions {
@@ -33,6 +38,7 @@ impl Default for Par2CreateOptions {
             block_count: None,
             block_size: None,
             recovery_block_count: None,
+            use_gpu: true,
         }
     }
 }
@@ -104,6 +110,247 @@ fn par2_relative_name(file: &Path, base_dir: &Path) -> String {
 
 fn round_up_4(v: u64) -> u64 {
     v.div_ceil(4).saturating_mul(4)
+}
+
+#[cfg(all(windows, not(test)))]
+pub(super) const GPU_MIN_WORK: u128 = 32_000_000;
+#[cfg(all(windows, test))]
+pub(super) const GPU_MIN_WORK: u128 = 8_000_000;
+#[cfg(all(windows, not(test)))]
+pub(super) const GPU_MIN_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(all(windows, test))]
+pub(super) const GPU_MIN_TOTAL_BYTES: u64 = 1;
+#[cfg(all(windows, not(test)))]
+pub(super) const GPU_MIN_RECOVERY_BLOCKS: usize = 32;
+#[cfg(all(windows, test))]
+pub(super) const GPU_MIN_RECOVERY_BLOCKS: usize = 1;
+
+fn emit_create_progress(
+    progress: Option<&ProgressCallback>,
+    done_units: u64,
+    recovery_count: usize,
+    slice_size: u64,
+    gpu: bool,
+) {
+    let Some(cb) = progress else { return };
+    let done = (done_units as usize).min(recovery_count);
+    let suffix = if gpu { " (GPU)" } else { "" };
+    cb(ProgressEvent {
+        stage: "par2-create".to_string(),
+        current_item: format!("recovery blocks {done}/{recovery_count}{suffix}"),
+        processed_entries: done,
+        total_entries: recovery_count,
+        processed_bytes: (done as u64).saturating_mul(slice_size),
+        total_bytes: (recovery_count as u64).saturating_mul(slice_size),
+        speed_bytes_per_sec: 0.0,
+        percent: done as f32 / recovery_count.max(1) as f32 * 100.0,
+        current_volume: 0,
+        total_volumes: 0,
+    });
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn submit_create_gpu_chunk(
+    acc: &mut hyperzip_win::gf16_gpu::Gf16Accumulator<'_>,
+    chunk_buf: &[u8],
+    chunk_count: usize,
+    chunk_global_start: usize,
+    start_exp: usize,
+    rows: usize,
+    total_slices: usize,
+    recovery_count: usize,
+    slice_size: u64,
+    slice_usize: usize,
+    constants: &[u16],
+    t: &GfTables,
+    tables: &mut Vec<u32>,
+    tmp: &mut [u32; FACTOR_TABLE_U32S],
+    slices_done: usize,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<bool> {
+    tables.clear();
+    for s in 0..chunk_count {
+        let c = constants[chunk_global_start + s];
+        for r in 0..rows {
+            let factor = gf_factor(c, (start_exp + r) as u32, t);
+            fill_factor_table(factor, t, tmp);
+            tables.extend_from_slice(tmp);
+        }
+    }
+    let done_units =
+        start_exp as u64 + ((rows as u64 * slices_done as u64) / total_slices.max(1) as u64);
+    let mut tick = || emit_create_progress(progress, done_units, recovery_count, slice_size, true);
+    match acc.submit(
+        &chunk_buf[..chunk_count * slice_usize],
+        chunk_count,
+        tables,
+        &mut tick,
+    ) {
+        Ok(()) => {
+            emit_create_progress(progress, done_units, recovery_count, slice_size, true);
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn try_generate_recovery_gpu(
+    prepared: &[PreparedFile],
+    constants: &[u16],
+    total_slices: usize,
+    recovery_count: usize,
+    slice_size: u64,
+    slice_usize: usize,
+    t: &GfTables,
+    cancel: &CancelToken,
+    progress: Option<&ProgressCallback>,
+) -> HyperResult<Option<Vec<Vec<u8>>>> {
+    use hyperzip_win::gf16_gpu::Gf16Gpu;
+    let total_bytes: u64 = prepared.iter().map(|p| p.size).sum();
+    let work = total_slices as u128 * recovery_count as u128 * (slice_size / 2) as u128;
+    if total_bytes < GPU_MIN_TOTAL_BYTES
+        || recovery_count < GPU_MIN_RECOVERY_BLOCKS
+        || work < GPU_MIN_WORK
+    {
+        return Ok(None);
+    }
+    let mut gpu = match Gf16Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return Ok(None),
+    };
+    let batch_rows = (RECOVERY_BATCH_BYTES / slice_usize).max(1);
+    let mut recovery: Vec<Vec<u8>> = Vec::with_capacity(recovery_count);
+    let mut start_exp = 0usize;
+    while start_exp < recovery_count {
+        cancel.check()?;
+        let rows = batch_rows.min(recovery_count - start_exp);
+        let mut acc = match gpu.begin(rows, slice_usize, None) {
+            Ok(a) => a,
+            Err(_) => return Ok(None),
+        };
+        let chunk_cap = acc.max_chunk_slices();
+        let mut chunk_buf = vec![0u8; chunk_cap * slice_usize];
+        let mut tables: Vec<u32> = Vec::new();
+        let mut tmp = [0u32; FACTOR_TABLE_U32S];
+        let mut chunk_count = 0usize;
+        let mut chunk_global_start = 0usize;
+        let mut global_idx = 0usize;
+        let mut slices_done = 0usize;
+        for pf in prepared {
+            if pf.slice_count == 0 {
+                continue;
+            }
+            let mut f = match File::open(&pf.disk_path) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let mut remaining = pf.size;
+            for _ in 0..pf.slice_count {
+                cancel.check()?;
+                let want = remaining.min(slice_size) as usize;
+                if chunk_count == 0 {
+                    chunk_global_start = global_idx;
+                }
+                let off = chunk_count * slice_usize;
+                let dst = &mut chunk_buf[off..off + slice_usize];
+                if f.read_exact(&mut dst[..want]).is_err() {
+                    return Ok(None);
+                }
+                if want < slice_usize {
+                    dst[want..].fill(0);
+                }
+                remaining -= want as u64;
+                global_idx += 1;
+                slices_done += 1;
+                chunk_count += 1;
+                if chunk_count == chunk_cap {
+                    let ok = submit_create_gpu_chunk(
+                        &mut acc,
+                        &chunk_buf,
+                        chunk_count,
+                        chunk_global_start,
+                        start_exp,
+                        rows,
+                        total_slices,
+                        recovery_count,
+                        slice_size,
+                        slice_usize,
+                        constants,
+                        t,
+                        &mut tables,
+                        &mut tmp,
+                        slices_done,
+                        progress,
+                    )?;
+                    if !ok {
+                        return Ok(None);
+                    }
+                    chunk_count = 0;
+                }
+            }
+        }
+        if chunk_count > 0 {
+            let ok = submit_create_gpu_chunk(
+                &mut acc,
+                &chunk_buf,
+                chunk_count,
+                chunk_global_start,
+                start_exp,
+                rows,
+                total_slices,
+                recovery_count,
+                slice_size,
+                slice_usize,
+                constants,
+                t,
+                &mut tables,
+                &mut tmp,
+                slices_done,
+                progress,
+            )?;
+            if !ok {
+                return Ok(None);
+            }
+        }
+        let done_units = (start_exp + rows) as u64;
+        let mut tick =
+            || emit_create_progress(progress, done_units, recovery_count, slice_size, true);
+        let out = match acc.finish(&mut tick) {
+            Ok(o) => o,
+            Err(_) => return Ok(None),
+        };
+        for chunk in out.chunks_exact(slice_usize) {
+            recovery.push(chunk.to_vec());
+        }
+        start_exp += rows;
+        emit_create_progress(
+            progress,
+            (start_exp.min(recovery_count)) as u64,
+            recovery_count,
+            slice_size,
+            true,
+        );
+    }
+    Ok(Some(recovery))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn try_generate_recovery_gpu(
+    _prepared: &[PreparedFile],
+    _constants: &[u16],
+    _total_slices: usize,
+    _recovery_count: usize,
+    _slice_size: u64,
+    _slice_usize: usize,
+    _t: &GfTables,
+    _cancel: &CancelToken,
+    _progress: Option<&ProgressCallback>,
+) -> HyperResult<Option<Vec<Vec<u8>>>> {
+    Ok(None)
 }
 
 /// Create a PAR2 recovery set (`.par2` index + `.volXX+YY.par2` parity volumes).
@@ -300,52 +547,74 @@ pub fn create_par2(
     let constants = input_constants(total_slices);
     let mut recovery: Vec<Vec<u8>> = Vec::with_capacity(recovery_count);
     if recovery_count > 0 {
-        let batch_rows = (RECOVERY_BATCH_BYTES / slice_usize).max(1);
-        let mut start_exp = 0usize;
-        while start_exp < recovery_count {
-            cancel.check()?;
-            let rows = batch_rows.min(recovery_count - start_exp);
-            let mut outs: Vec<Vec<u8>> = (0..rows).map(|_| vec![0u8; slice_usize]).collect();
-            let mut global_idx = 0usize;
-            let mut buf = vec![0u8; slice_usize];
-            for pf in &prepared {
-                if pf.slice_count == 0 {
-                    continue;
-                }
-                let mut f = File::open(&pf.disk_path)?;
-                let mut remaining = pf.size;
-                for _ in 0..pf.slice_count {
-                    cancel.check()?;
-                    let want = remaining.min(slice_size) as usize;
-                    f.read_exact(&mut buf[..want])?;
-                    if want < slice_usize {
-                        buf[want..].fill(0);
-                    }
-                    let c = constants[global_idx];
-                    for (r, out) in outs.iter_mut().enumerate() {
-                        let factor = gf_factor(c, (start_exp + r) as u32, t);
-                        xor_mul_slice(out, &buf, factor, t);
-                    }
-                    remaining -= want as u64;
-                    global_idx += 1;
-                }
+        let mut gpu_done = false;
+        #[cfg(windows)]
+        if opts.use_gpu {
+            let gpu_result = try_generate_recovery_gpu(
+                &prepared,
+                &constants,
+                total_slices,
+                recovery_count,
+                slice_size,
+                slice_usize,
+                t,
+                cancel,
+                progress,
+            )?;
+            if let Some(rec) = gpu_result {
+                recovery = rec;
+                gpu_done = true;
             }
-            recovery.extend(outs);
-            start_exp += rows;
-            if let Some(cb) = progress {
-                let done = start_exp.min(recovery_count);
-                cb(ProgressEvent {
-                    stage: "par2-create".to_string(),
-                    current_item: format!("recovery blocks {done}/{recovery_count}"),
-                    processed_entries: done,
-                    total_entries: recovery_count,
-                    processed_bytes: (done as u64).saturating_mul(slice_size),
-                    total_bytes: (recovery_count as u64).saturating_mul(slice_size),
-                    speed_bytes_per_sec: 0.0,
-                    percent: done as f32 / recovery_count.max(1) as f32 * 100.0,
-                    current_volume: 0,
-                    total_volumes: 0,
-                });
+        }
+        let _ = &mut gpu_done;
+        if !gpu_done {
+            let batch_rows = (RECOVERY_BATCH_BYTES / slice_usize).max(1);
+            let mut start_exp = 0usize;
+            while start_exp < recovery_count {
+                cancel.check()?;
+                let rows = batch_rows.min(recovery_count - start_exp);
+                let mut outs: Vec<Vec<u8>> = (0..rows).map(|_| vec![0u8; slice_usize]).collect();
+                let mut global_idx = 0usize;
+                let mut buf = vec![0u8; slice_usize];
+                for pf in &prepared {
+                    if pf.slice_count == 0 {
+                        continue;
+                    }
+                    let mut f = File::open(&pf.disk_path)?;
+                    let mut remaining = pf.size;
+                    for _ in 0..pf.slice_count {
+                        cancel.check()?;
+                        let want = remaining.min(slice_size) as usize;
+                        f.read_exact(&mut buf[..want])?;
+                        if want < slice_usize {
+                            buf[want..].fill(0);
+                        }
+                        let c = constants[global_idx];
+                        for (r, out) in outs.iter_mut().enumerate() {
+                            let factor = gf_factor(c, (start_exp + r) as u32, t);
+                            xor_mul_slice(out, &buf, factor, t);
+                        }
+                        remaining -= want as u64;
+                        global_idx += 1;
+                    }
+                }
+                recovery.extend(outs);
+                start_exp += rows;
+                if let Some(cb) = progress {
+                    let done = start_exp.min(recovery_count);
+                    cb(ProgressEvent {
+                        stage: "par2-create".to_string(),
+                        current_item: format!("recovery blocks {done}/{recovery_count}"),
+                        processed_entries: done,
+                        total_entries: recovery_count,
+                        processed_bytes: (done as u64).saturating_mul(slice_size),
+                        total_bytes: (recovery_count as u64).saturating_mul(slice_size),
+                        speed_bytes_per_sec: 0.0,
+                        percent: done as f32 / recovery_count.max(1) as f32 * 100.0,
+                        current_volume: 0,
+                        total_volumes: 0,
+                    });
+                }
             }
         }
     }

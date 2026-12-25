@@ -559,9 +559,10 @@ pub struct CompressOptions {
     /// Automatically load `.gitignore` rules from input directories when collecting files.
     #[serde(default)]
     pub respect_gitignore: bool,
-    /// ZIP large-file chunk-parallel compression for the Zstd codec (independent
-    /// per-chunk frames merged into one entry). Disable for strict third-party
-    /// compatibility with ZIP+Zstd readers that only decode a single frame.
+    /// ZIP large-file parallel compression: pigz-style multithreaded Deflate (>= 16 MiB,
+    /// stitched into one standard Deflate stream) and chunk-parallel Zstd (>= 16 MiB,
+    /// independent per-chunk frames merged into one entry). Disabling also falls back to
+    /// single-frame Zstd for strict third-party ZIP+Zstd readers that only decode one frame.
     #[serde(default = "default_true")]
     pub zip_mt_zstd: bool,
 }
@@ -753,6 +754,11 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
+    }
+
+    /// Shared flag handle for engines that poll cancellation through an `AtomicBool`.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
     }
 
     pub fn check(&self) -> crate::HyperResult<()> {

@@ -2030,13 +2030,14 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-cli"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "hyperzip-core",
  "hyperzip-win",
+ "mimalloc",
  "rayon",
  "regex",
  "serde",
@@ -2047,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ar",
  "blake3",
@@ -2067,6 +2068,7 @@ dependencies = [
  "hex",
  "hyperzip-win",
  "inno",
+ "libdeflater",
  "lz4_flex 0.11.7",
  "lzma-rust2 0.25.0",
  "lzxd",
@@ -2095,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-gui"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arboard",
  "chrono",
@@ -2106,6 +2108,7 @@ dependencies = [
  "hyperzip-core",
  "hyperzip-win",
  "image",
+ "mimalloc",
  "raw-window-handle",
  "rayon",
  "regex",
@@ -2121,14 +2124,14 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-lzma2-sys"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "hyperzip-shell"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "hyperzip-win",
  "windows",
@@ -2137,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "hyperzip-win"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2542,6 +2545,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
+dependencies = [
+ "libdeflate-sys",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2549,6 +2570,15 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -2687,6 +2717,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]

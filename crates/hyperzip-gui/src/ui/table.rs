@@ -268,6 +268,10 @@ impl HyperZipApp {
                 .striped(false)
                 .resizable(true)
                 .auto_shrink([false, false])
+                // 表格视口必须跟随剩余可用高度收缩：egui_extras 默认
+                // min_scrolled_height = 200，页面变矮（窗口缩小/顶部换行）后
+                // 滚动区仍按 200pt 占位，超出部分被面板裁剪且无法滚动。
+                .min_scrolled_height(0.0)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .drag_to_scroll(false)
                 // 列宽必须能装进最小窗口（800pt 窗口 → 表格可用宽度约 750pt）：

@@ -374,6 +374,32 @@ fn spawn_queue_task(
         let _ = tx_prog.send(QueueWorkerMsg::Progress { id, event: ev });
     });
 
+    let initial_item = match &op {
+        QueueOp::Compress { out_path, .. } => out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| out_path.display().to_string()),
+        QueueOp::Extract { archive_path, .. } => archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| archive_path.display().to_string()),
+    };
+    let _ = tx.send(QueueWorkerMsg::Progress {
+        id,
+        event: ProgressEvent {
+            stage: "prepare".to_string(),
+            current_item: initial_item,
+            processed_entries: 0,
+            total_entries: 0,
+            processed_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0.0,
+            percent: 0.0,
+            current_volume: 0,
+            total_volumes: 0,
+        },
+    });
+
     std::thread::spawn(move || match op {
         QueueOp::Compress {
             out_path,

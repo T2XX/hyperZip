@@ -97,6 +97,20 @@ pub(super) fn xor_mul_slice(dst: &mut [u8], src: &[u8], factor: u16, t: &GfTable
     }
 }
 
+/// Number of u32 entries in one 4-bit split-table coefficient.
+pub(super) const FACTOR_TABLE_U32S: usize = 64;
+
+/// Build four 16-entry nibble tables for `x * factor`:
+/// `table[k * 16 + n] = gf_mul(n << (4 * k), factor)`.
+pub(super) fn fill_factor_table(factor: u16, t: &GfTables, out: &mut [u32; FACTOR_TABLE_U32S]) {
+    for k in 0..4usize {
+        for n in 0..16usize {
+            let x = ((n << (4 * k)) & 0xFFFF) as u16;
+            out[k * 16 + n] = gf_mul(x, factor, t) as u32;
+        }
+    }
+}
+
 pub(super) fn invert_gf_matrix(a: &[Vec<u16>], t: &GfTables) -> Option<Vec<Vec<u16>>> {
     let n = a.len();
     let mut m: Vec<Vec<u16>> = a.to_vec();

@@ -93,7 +93,7 @@ cargo +nightly fuzz run fuzz_parsers --manifest-path fuzz/Cargo.toml
 - **CI（`ci.yml`）**：推送到 `main` 或发起 Pull Request 时，在 `windows-latest` 上运行 `cargo fmt --all -- --check`、`cargo check --workspace --tests`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
 - **Release（`release.yml`）**：推送 `v*` 标签，或手动运行（`workflow_dispatch`）并可选填写 `tag` 输入时触发。
   - **`verify` 任务**：运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。
-  - **`build` 任务**：在 `windows-latest` 上以静态 CRT 编译 `hyperzip-gui`、`hyperzip-cli`、`hyperzip-shell`，打包 `HyperZip-win-x64.zip`（含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`portable.flag`）并上传为制品 `hyperzip`。
+  - **`build` 任务**：在 `windows-latest` 上运行 `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell`（fat-LTO + `.cargo/config.toml` 静态 CRT）编译 `hyperzip-gui`、`hyperzip-cli`、`hyperzip-shell`，打包 `HyperZip-win-x64.zip`（含 `HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`portable.flag`）并上传为制品 `hyperzip`。
   - **`release` 任务**：仅在标签推送或填写 `tag` 时执行，优先从 `CHANGELOG.md` 提取对应版本章节作为正文（未找到时回退到最后一条提交信息），把 `dist/*` 作为附件发布 GitHub Release。
 - **Fuzz（`fuzz.yml`）**：每周一 03:00 UTC 定时或手动触发，运行 `cargo fuzz run fuzz_parsers`。
 - 完整的构建、打包与发版步骤见 [构建与发布指南](docs/zh-cn/developer-guide/building-and-release.md)。

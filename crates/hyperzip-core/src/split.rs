@@ -72,7 +72,7 @@ pub fn split_file(
         ));
     }
 
-    let mut src = File::open(source)?;
+    let mut src = hyperzip_win::fs_io::open_sequential_read(source)?;
     let total_size = src.metadata()?.len();
     let mut volumes = Vec::new();
     let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB bounded I/O buffer
@@ -234,7 +234,7 @@ pub fn join_volumes(first_volume: &Path, output: &Path) -> HyperResult<u64> {
     let mut written = 0u64;
 
     for vol in &vols {
-        let mut src = File::open(vol)?;
+        let mut src = hyperzip_win::fs_io::open_sequential_read(vol)?;
         loop {
             let n = src.read(&mut buf)?;
             if n == 0 {
@@ -405,7 +405,7 @@ impl MultiVolumeReader {
             offset += len;
         }
         let first_file = if !volumes.is_empty() {
-            Some(File::open(&volumes[0].path)?)
+            Some(hyperzip_win::fs_io::open_sequential_read(&volumes[0].path)?)
         } else {
             None
         };
@@ -449,7 +449,9 @@ impl MultiVolumeReader {
         }
         let local_offset = global_pos - self.volumes[idx].start_offset;
         if self.current_idx != idx || self.current_file.is_none() {
-            self.current_file = Some(File::open(&self.volumes[idx].path)?);
+            self.current_file = Some(hyperzip_win::fs_io::open_sequential_read(
+                &self.volumes[idx].path,
+            )?);
             self.current_idx = idx;
         }
         if let Some(ref mut f) = self.current_file {

@@ -10,14 +10,14 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/hyperzip.ico");
         res.set("ProductName", "HyperZip");
-        res.set("FileDescription", "HyperZip - 极致性能多格式压缩与解压工具");
+        res.set("FileDescription", "HyperZip");
         res.set("CompanyName", "HyperZip Contributors");
         res.set("OriginalFilename", "HyperZip.exe");
         res.set("InternalName", "HyperZip");
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="2.0.1.0" processorArchitecture="*" name="HyperZip.Desktop" type="win32"/>
+  <assemblyIdentity version="2.0.2.0" processorArchitecture="*" name="HyperZip.Desktop" type="win32"/>
   <description>HyperZip Native Archiver</description>
   <dependency>
     <dependentAssembly>

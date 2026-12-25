@@ -40,17 +40,21 @@ Release binaries land in `target\release\`:
 | `hzip.exe` | `hyperzip-cli` | Console tool, NDJSON progress support |
 | `hyperzip_shell.dll` | `hyperzip-shell` | Win11 `IExplorerCommand` COM DLL |
 
-Profiles are defined in the root [Cargo.toml](../../../Cargo.toml): `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.
+Profiles are defined in the root [Cargo.toml](../../../Cargo.toml): `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`. Both the desktop app (`hyperzip-gui`) and the CLI (`hyperzip-cli`) use `mimalloc` as their global allocator.
 
 ---
 
 ## 3. Packaging a Portable Build Locally
 
-The CI pipeline produces exactly one distributable: a portable zip. Reproduce it locally with:
+The CI pipeline produces exactly one distributable: a portable zip. Reproduce it locally by building the three release targets first:
 
 ```powershell
 cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+```
 
+Then assemble and compress the portable folder:
+
+```powershell
 New-Item -ItemType Directory -Force dist\portable | Out-Null
 Copy-Item target\release\hyperzip.exe dist\portable\HyperZip.exe
 Copy-Item target\release\hzip.exe dist\portable\hzip.exe
@@ -118,8 +122,8 @@ Runs only after `verify` succeeds:
 1. `actions/checkout@v6` — checkout the tagged (or dispatched) commit.
 2. `dtolnay/rust-toolchain@stable` — install the stable MSVC toolchain.
 3. `Swatinem/rust-cache@v2` with cache key `portable` — reuse `target/` between runs.
-4. Build with `RUSTFLAGS="-C target-feature=+crt-static"`:
-   ```text
+4. Build the three release targets (`+crt-static` comes from `.cargo/config.toml`):
+   ```powershell
    cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
    ```
 5. Assemble `dist\portable\` — `HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and an empty `portable.flag` — then compress to `dist\HyperZip-win-x64.zip`.

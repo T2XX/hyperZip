@@ -40,17 +40,21 @@ Release 产物位于 `target\release\`：
 | `hzip.exe` | `hyperzip-cli` | 命令行工具，支持 NDJSON 结构化进度 |
 | `hyperzip_shell.dll` | `hyperzip-shell` | Win11 `IExplorerCommand` COM DLL |
 
-编译配置定义在根 [Cargo.toml](../../../Cargo.toml)：`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`、`panic = "abort"`。
+编译配置定义在根 [Cargo.toml](../../../Cargo.toml)：`lto = "fat"`、`codegen-units = 1`、`strip = "symbols"`、`panic = "abort"`。桌面端（`hyperzip-gui`）与命令行（`hyperzip-cli`）均以 `mimalloc` 作为全局内存分配器。
 
 ---
 
 ## 3. 本地打包便携版
 
-CI 只产出一个分发物：便携 zip。本地可用以下命令复现：
+CI 只产出一个分发物：便携 zip。本地可用以下命令先构建三个 Release 目标：
 
 ```powershell
 cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+```
 
+然后组装并打包便携目录：
+
+```powershell
 New-Item -ItemType Directory -Force dist\portable | Out-Null
 Copy-Item target\release\hyperzip.exe dist\portable\HyperZip.exe
 Copy-Item target\release\hzip.exe dist\portable\hzip.exe
@@ -118,8 +122,8 @@ verify (windows-latest) ──needs──▶ build (windows-latest) ──needs�
 1. `actions/checkout@v6` —— 检出打标签（或手动触发）对应的提交。
 2. `dtolnay/rust-toolchain@stable` —— 安装 stable MSVC 工具链。
 3. `Swatinem/rust-cache@v2`（缓存键 `portable`）—— 复用 `target/` 缓存加速构建。
-4. 以 `RUSTFLAGS="-C target-feature=+crt-static"` 执行：
-   ```text
+4. 构建三个 Release 目标（静态 CRT 参数来自 `.cargo/config.toml`）：
+   ```powershell
    cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
    ```
 5. 组装 `dist\portable\`（`HyperZip.exe`、`hzip.exe`、`hyperzip_shell.dll`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 与空文件 `portable.flag`），压缩为 `dist\HyperZip-win-x64.zip`。

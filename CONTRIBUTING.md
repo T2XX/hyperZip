@@ -93,7 +93,7 @@ The repository has three workflows: [.github/workflows/ci.yml](.github/workflows
 - **CI (`ci.yml`)**: on pushes and pull requests to `main`, runs `cargo fmt --all -- --check`, `cargo check --workspace --tests`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on `windows-latest`.
 - **Release (`release.yml`)**: triggered by pushing a `v*` tag or manually via `workflow_dispatch` with an optional `tag` input.
   - **`verify` job**: runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-  - **`build` job**: on `windows-latest`, compiles `hyperzip-gui`, `hyperzip-cli`, and `hyperzip-shell` with static CRT, packages `HyperZip-win-x64.zip` (`HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `portable.flag`), and uploads it as the `hyperzip` artifact.
+  - **`build` job**: on `windows-latest`, runs `cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell` (fat-LTO + static CRT via `.cargo/config.toml`) to compile `hyperzip-gui`, `hyperzip-cli`, and `hyperzip-shell`, packages `HyperZip-win-x64.zip` (`HyperZip.exe`, `hzip.exe`, `hyperzip_shell.dll`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `portable.flag`), and uploads it as the `hyperzip` artifact.
   - **`release` job**: runs only for tag pushes or a non-empty `tag` input; extracts the matching version section from `CHANGELOG.md` (falling back to the last commit message) and publishes `dist/*` as GitHub Release assets.
 - **Fuzz (`fuzz.yml`)**: runs weekly (Mondays 03:00 UTC) or via `workflow_dispatch` to execute `cargo fuzz run fuzz_parsers`.
 - Full build, packaging, and release steps: [Build & Release](docs/en-us/developer-guide/building-and-release.md).

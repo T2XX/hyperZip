@@ -20,6 +20,7 @@ pub(crate) fn run_par2_command(
             block_size,
             recovery_blocks,
             output,
+            no_gpu,
         } => {
             if !(1..=100).contains(&redundancy) {
                 bail!("--redundancy must be between 1 and 100");
@@ -45,6 +46,7 @@ pub(crate) fn run_par2_command(
                 block_count: blocks,
                 block_size,
                 recovery_block_count: recovery_blocks,
+                use_gpu: !no_gpu,
             };
             let cb = make_progress_callback(json_mode);
             let report = par2::create_par2(&files, &index, &opts, cancel, Some(&cb))?;

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-25
+
+### Added
+
+- Direct3D 12 compute-shader acceleration for PAR2 recovery-block generation and repair (GF(2^16) slice accumulation, two ping-pong GPU slots, 4-bit split-table coefficients in shared memory). It engages automatically above the workload thresholds (total input ≥ 256 MiB, ≥ 32 recovery blocks, sufficient slice × block work), falls back to the CPU path when D3D12 is unavailable or a GPU step fails, and can be disabled with `hzip par2 create --no-gpu`. PAR2 create/repair now also emit progress events (`par2-create` / `par2-repair`, GPU steps suffixed with `(GPU)`).
+- Multithreaded pigz-style Deflate for unencrypted ZIP entries ≥ 16 MiB (4 MiB chunks with 32 KiB dictionary carry-over stitched into one standard Deflate stream, gated by the large-file parallel option `--no-zip-parallel` / GUI checkbox).
+- Multithreaded pigz-style Gzip writer for `.gz` / `.tar.gz` (adaptive 128 KiB–1 MiB chunks compressed in parallel with 32 KiB dictionary carry-over and `Sync` flushes, emitted as a single standard Gzip member).
+- Zstd long-distance matching (LDM) for `.zst` / `.tar.zst` in `fast`, `balanced`, and `ultra` presets when no custom compression level is specified; the window adapts to the input size (smallest power of two covering the input, `window_log` 21–27, capped at 128 MiB) and LDM only engages above 2 MiB of input.
+
+### Changed
+
+- Release profile switched from `lto = "thin"` to `lto = "fat"`, and both the GUI and CLI now use `mimalloc` as their global allocator.
+- ZIP compression speedup: unencrypted archives are written through a lightweight streaming writer that emits Local File Headers and raw compressed payloads straight into the archive and accumulates the Central Directory in memory (no per-entry temp ZIPs or `raw_copy_file` copies). Small/medium Deflate files (≤ 16 MiB) use `libdeflate` on the Rayon pool (batch limits 4,096 files / 32 MiB, directory entries batched inline); large Deflate (pigz-style stitched stream) and Zstd (8 MiB multi-frame) entries stream chunk-parallel directly into the entry. `--no-zip-parallel` also disables pigz-style MT Deflate. Encrypted archives keep the `ZipWriter` AES streaming path.
+- `.gz` / `.tar.gz` preset levels are now distinct: `fast` = 3, `balanced` = 6, `ultra` = 9 (previously both `balanced` and `ultra` clamped to 9); `.zst` / `.tar.zst` `fast` uses level 1 (with LDM) for speed.
+- Faster extraction: ZIP parallel extraction decodes entries < 64 KiB into one bounded buffer for a single write, kicks off async mmap read-ahead (`prefetch_mmap_slice`), and reports byte-level progress while decompressing; `.7z` and `.tar.*` use deduplicated directory pre-creation plus buffered parallel batch writes for files ≤ 1 MiB; `FILE_FLAG_SEQUENTIAL_SCAN` read hints, parallel MotW ADS writes, and a process-wide cached AMSI module/context.
+- 7z LZMA2 compression now propagates `CancelToken` into the C encoder progress callback and pipe I/O for prompt cancellation, and reports byte-level progress inside solid blocks; ZIP parallel/streaming compression and extraction also report byte-level progress.
+- Solid archive sorting now orders by cluster group → extension → base filename → full path so same-series filenames group across directories.
+- GUI polish: task queue items immediately show a progress bar and detailed live metrics (`percent`, bytes, speed, current item, elapsed time) with deferred cancel/remove mutations, the status-bar speed readout uses a fixed-width slot to prevent layout jitter, the password input / generator button row adapts to narrow widths (eye toggle drawn inline), and the ZIP parallel toggle tooltip explains the Deflate/Zstd thresholds and compatibility behavior.
+
 ## [2.0.1] - 2026-12-25
 
 ### Added
@@ -39,6 +58,7 @@ Initial public release: native core engine, desktop GUI, `hzip` CLI, and the Win
 - **Performance**: runtime SIMD detection (`AVX2` / `AES-NI` / `PCLMULQDQ`), hybrid P/E-core thread pinning (all / P-only / E-only background mode), NTFS `SetEndOfFile` preallocation, static CRT linking, and single-file portable execution.
 - **Documentation & release**: bilingual docs (`docs/en-us/`, `docs/zh-cn/`), WiX MSI and Winget manifest templates, fuzzing targets, and the portable `win-x64` release workflow.
 
-[Unreleased]: https://github.com/ns2250225/hyperZip/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/ns2250225/hyperZip/compare/v2.0.2...HEAD
+[2.0.2]: https://github.com/ns2250225/hyperZip/releases/tag/v2.0.2
 [2.0.1]: https://github.com/ns2250225/hyperZip/releases/tag/v2.0.1
 [2.0.0]: https://github.com/ns2250225/hyperZip/releases/tag/v2.0.0

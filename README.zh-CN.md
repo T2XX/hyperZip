@@ -38,10 +38,10 @@
 
 ## 主要功能
 
-- **硬件加速与大小核调度**：运行时自动探测 SIMD 指令集（`AVX2` / `AES-NI` / `PCLMULQDQ`），支持 Windows P/E 大小核绑核（全核 / 仅 P 核 / 仅 E 核后台模式）与 NTFS `SetEndOfFile` 空间预分配。
+- **硬件加速与大小核调度**：运行时自动探测 SIMD 指令集（`AVX2` / `AES-NI` / `PCLMULQDQ`），支持 Windows P/E 大小核绑核（全核 / 仅 P 核 / 仅 E 核后台模式）、NTFS `SetEndOfFile` 空间预分配与顺序预读提示；ZIP 采用 libdeflate 并行压缩与流式写盘、pigz 式大文件多线程 Deflate，`.gz` / `.tar.gz` 采用并行 Gzip，`.zst` / `.tar.zst` 启用自适应窗口 LDM，`.7z` / `.tar.*` 小文件批量并发落盘，并启用 `mimalloc` 全局分配器与 fat-LTO 发布构建。
 - **30 种格式与智能策略**：主流归档完整读写、复合 `.tar.*`（含 `.tar.br`）零临时文件流式编解码、`.lz4`/`.br` 单流读写、`.iso`（UDF ECMA-167 / ISO 9660 / Joliet）及 `.msi` / `.exe` SFX / NSIS / Inno 安装包只读拆包；内置 Smart Store / Smart Extract 与跨平台文件名编码识别。
 - **安全、隐私与容错恢复**：默认拦截 Zip Slip、Zip Bomb、符号链接逃逸、RTLO 双向反转字符与双重扩展名；支持 MotW (`:Zone.Identifier`) 继承、Windows Defender / AMSI 扫描、隐私模式打包、Windows Hello 密码本解锁；支持损坏归档抢救、分卷免拼接直读与并发哈希校验（`BLAKE3` / `SHA-256` / `CRC32`）。
-- **共享工作流**：支持在压缩包内直接添加或删除条目（ZIP / 7z / TAR 系列）、解压冲突策略（每次询问 / 覆盖 / 跳过 / 自动重命名）、哈希计算与校验清单弹窗、后台任务队列（并发上限、速度限制、完成通知、自动关机）、标准 **PAR2 恢复集**（生成 / 校验 / 修复，CLI 同样可用）、打开归档后自动运行的后台“完整性健康度”面板，以及压缩包对比与增量补丁生成。
+- **共享工作流**：支持在压缩包内直接添加或删除条目（ZIP / 7z / TAR 系列）、解压冲突策略（每次询问 / 覆盖 / 跳过 / 自动重命名）、哈希计算与校验清单弹窗、后台任务队列（并发上限、速度限制、完成通知、自动关机）、标准 **PAR2 恢复集**（生成 / 校验 / 修复，大样本自动启用 D3D12 GPU 加速，CLI 同样可用）、打开归档后自动运行的后台“完整性健康度”面板，以及压缩包对比与增量补丁生成。
 - **Windows 原生桌面体验**：百万级条目虚拟滚动、Everything 风格实时筛选、流式全文搜索（按条目有界读取、可取消、命中可预览）、免解压预览（`Space` / 双击，支持代码高亮、JSON、Markdown、图片与 Hex）、系统剪贴板 `CF_HDROP` 文件粘贴与复制（`Ctrl+V` 粘贴文件到压缩列表、复制选中条目到资源管理器）、虚拟文件流拖出（直接按住已选中的列表行拖到资源管理器/桌面，或按住「拖出」按钮）、`ITaskbarList3` 任务栏进度同步与无黑框紧凑进度窗。
 - **主题与多语言**：内置 9 套兼容预设强调色种子、Mica / Mica Alt / Acrylic 原生窗口材质、透明度/圆角/行高微调、基于单一 `#RRGGBB` 种子的强调色派生，以及 `ui_scale`（`75%`–`175%`，快捷键 `Ctrl +/-/0`）与 `language` 配置，内置简体中文 / English / 日本語界面（无需外部语言包或运行时导入）。
 
@@ -122,7 +122,7 @@ cargo build --release --workspace
 | [**安全与隐私**](./docs/zh-cn/user-guide/security-privacy.md) | 所有用户 | MotW 继承、RTLO/双重扩展名拦截、Defender/AMSI、隐私打包、Windows Hello |
 | [**支持格式与智能策略**](./docs/zh-cn/user-guide/formats.md) | 所有用户 | 30 种格式说明、Smart Store/Extract、编码识别、分卷直读、容错恢复与路线图 |
 | [**`hzip` 命令行参考手册**](./docs/zh-cn/user-guide/cli-guide.md) | 命令行用户 / 运维 | `hzip.exe` 全部子命令、常用参数、哈希/恢复/密码本及脚本用法 |
-| [**性能对比实测**](./docs/zh-cn/user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Windows bsdtar、PowerShell 的实测对比 |
+| [**性能对比实测**](./docs/zh-cn/user-guide/benchmarks.md) | 所有用户 | 与 7-Zip 26.00、Bandizip 8.03、官方 zstd 1.5.7、pigz 2.8、WinRAR 7.30 的实测对比 |
 | [**主题系统与外观指南**](./docs/zh-cn/user-guide/themes.md) | 所有用户 | 9 套预设强调色种子、Windows 原生窗口材质、外观微调与强调色派生 |
 
 ### 开发者指南

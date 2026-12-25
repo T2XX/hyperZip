@@ -1,6 +1,6 @@
 # Winget package manifest template for HyperZip (PRD Section 4.5)
 PackageIdentifier: HyperZip.HyperZip
-PackageVersion: 2.0.1
+PackageVersion: 2.0.2
 PackageLocale: zh-CN
 Publisher: HyperZip Contributors
 PackageName: HyperZip
@@ -21,7 +21,7 @@ Installers:
       Silent: /quiet /norestart
       SilentWithProgress: /passive /norestart
     # Update InstallerUrl and InstallerSha256 after publishing the signed/built MSI asset.
-    InstallerUrl: https://github.com/ns2250225/hyperZip/releases/download/v2.0.1/HyperZip-2.0.1-x64.msi
+    InstallerUrl: https://github.com/ns2250225/hyperZip/releases/download/v2.0.2/HyperZip-2.0.2-x64.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: singleton
 ManifestVersion: 1.6.0

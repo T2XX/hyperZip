@@ -10,7 +10,7 @@ Overview of **HyperZip** security and privacy features: download provenance, spo
 
 Archives downloaded by a browser carry the NTFS alternate data stream `:Zone.Identifier` (usually containing `ZoneId=3`). If an archiver drops this marker, Windows SmartScreen and Office Protected View can be bypassed.
 
-- **Default behavior**: `propagate_motw` is `true`. On extraction HyperZip reads the source archive's `:Zone.Identifier` and writes it to every extracted file.
+- **Default behavior**: `propagate_motw` is `true`. On extraction HyperZip reads the source archive's `:Zone.Identifier` and writes it to every extracted file (ADS writes run concurrently via Rayon, reducing overhead on archives with many small files).
 - **Graceful fallback**: skipped on FAT32 / exFAT volumes that do not support NTFS ADS, without interrupting extraction.
 - **Reporting**: when the source archive came from the Internet (`ZoneId=3`) or a restricted site (`ZoneId=4`), the extraction report's `warnings` record how many files inherited the marker.
 - **CLI control**: opt out with `hzip x archive.zip --no-motw`.
@@ -37,8 +37,8 @@ HyperZip loads Windows anti-malware capabilities dynamically at runtime (`LoadLi
   - Locates `%ProgramFiles%\Windows Defender\MpCmdRun.exe` (plus the newest platform directory under `ProgramData\Microsoft\Windows Defender\Platform`).
   - Runs `MpCmdRun.exe -Scan -ScanType 3 -File <archive> -DisableRemediation`; on a threat it only reports and aborts extraction and never silently deletes the source archive.
 - **Windows AMSI in-memory scan (`amsi_scan_enabled` / `--amsi-scan`)**
-  - Loads `amsi.dll` and calls `AmsiInitialize` / `AmsiScanBuffer` on extracted file buffers up to 16 MiB.
-  - On detection the extracted file is deleted immediately and a `ThreatDetected` error is returned.
+  - Loads `amsi.dll` dynamically; the module handle, exported function table, and `AmsiInitialize` context are initialized once per process and cached, opening/closing only an independent session per scan and calling `AmsiScanBuffer` — avoiding repeated DLL load and context init overhead per file.
+  - Scans extracted file buffers up to 16 MiB. On detection the extracted file is deleted immediately and a `ThreatDetected` error is returned.
 
 ---
 

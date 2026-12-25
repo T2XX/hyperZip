@@ -15,6 +15,9 @@ use hyperzip_win::shell_batch::coalesce_shell_batch;
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/hyperzip.png");
 
 /// Clean up accidental trailing quote if Windows Shell passed a drive root like `"D:\"`.

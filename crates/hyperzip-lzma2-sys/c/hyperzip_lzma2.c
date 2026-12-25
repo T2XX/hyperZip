@@ -97,6 +97,21 @@ int hz_lzma2_enc_prop(
   return (int)res;
 }
 
+typedef struct {
+  ICompressProgress vt;
+  const volatile uint8_t *cancel;
+} HzProgress;
+
+static SRes hz_progress_cb(ICompressProgressPtr p, UInt64 inSize, UInt64 outSize) {
+  HzProgress *s = (HzProgress *)p;
+  (void)inSize;
+  (void)outSize;
+  if (s->cancel && *s->cancel) {
+    return SZ_ERROR_PROGRESS;
+  }
+  return SZ_OK;
+}
+
 int hz_lzma2_encode_stream(
     uint32_t level,
     uint32_t dict_size,
@@ -106,6 +121,7 @@ int hz_lzma2_encode_stream(
     void *read_ctx,
     HzWriteFn write_fn,
     void *write_ctx,
+    const uint8_t *cancel_flag,
     uint8_t *out_prop) {
   CLzma2EncHandle enc = Lzma2Enc_Create(&g_Alloc, &g_BigAlloc);
   if (!enc) {
@@ -134,7 +150,11 @@ int hz_lzma2_encode_stream(
   out_s.ctx = write_ctx;
   out_s.err = 0;
 
-  res = Lzma2Enc_Encode2(enc, &out_s.vt, NULL, NULL, &in_s.vt, NULL, 0, NULL);
+  HzProgress prog;
+  prog.vt.Progress = hz_progress_cb;
+  prog.cancel = cancel_flag;
+
+  res = Lzma2Enc_Encode2(enc, &out_s.vt, NULL, NULL, &in_s.vt, NULL, 0, &prog.vt);
   Lzma2Enc_Destroy(enc);
   return (int)res;
 }

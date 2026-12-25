@@ -22,3 +22,4 @@ rayon.workspace = true
 regex.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+mimalloc.workspace = true

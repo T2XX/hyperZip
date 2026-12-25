@@ -26,6 +26,7 @@ regex.workspace = true
 crossbeam-channel.workspace = true
 rayon.workspace = true
 arboard = "3.4"
+mimalloc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.6"

@@ -59,8 +59,10 @@ hzip a source.zip ./repo -x target/,node_modules/,.git/,*.tmp
 | `-x` / `--exclude <PATTERN>` | Exclude matching paths (comma-separated or repeatable, e.g. `-x target/,node_modules/,.git/,*.tmp`) |
 | `--gitignore` | Automatically load `.gitignore` rules from input directories |
 | `--template <NAME>` | Apply a saved compression template from `hyperzip.json` |
-| `--no-zip-parallel` | Disable chunk-parallel compression of large Zstd ZIP entries (single-frame output for stricter third-party compatibility; slower) |
+| `--no-zip-parallel` | Disable large-file ZIP parallel compression: large Zstd entries fall back to single-frame single-threaded output (strict compatibility with third-party ZIP+Zstd readers), and Deflate entries ≥ 16 MiB also skip pigz-style multithreaded chunking (which otherwise emits a single standard Deflate stream) |
 | `--json` | Emit NDJSON progress events |
+
+> Default levels per `--preset`: `.gz` / `.tar.gz` use `3 / 6 / 9` (`fast` / `balanced` / `ultra`); `.zst` / `.tar.zst` use `1 / 9 / 19` and enable adaptive-window Zstd long-distance matching (up to 128 MiB) when no `--level` is given and input exceeds 2 MiB; `.7z` and other formats use `3 / 9 / 19`.
 
 ---
 
@@ -295,9 +297,13 @@ hzip par2 verify backup.zip.par2
 
 # Repair missing or damaged data files (in place by default, or into -o directory; exit 2 if files remain unverified)
 hzip par2 repair backup.zip.par2
+
+# Force CPU-only recovery block generation (disable D3D12 GPU acceleration)
+hzip par2 create backup.zip -r 10 --no-gpu
 ```
 
 > `par2 create -r` accepts `1–100`; `--recovery-blocks` overrides `-r`, and `--blocks` fixes the number of source slices per file.
+> Recovery-block generation and repair automatically use D3D12 GPU acceleration when total input ≥ 256 MiB, recovery blocks ≥ 32, and the work thresholds are met (progress events carry a `(GPU)` marker); they fall back to CPU automatically when no suitable GPU is available or any GPU step fails. `--no-gpu` forces the CPU path.
 
 ---
 

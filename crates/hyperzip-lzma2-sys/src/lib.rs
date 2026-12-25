@@ -4,8 +4,10 @@
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 const SZ_OK: i32 = 0;
 const PIPE_BUF_CAP: usize = 4 * 1024 * 1024;
@@ -39,6 +41,7 @@ extern "C" {
         read_ctx: *mut c_void,
         write_fn: HzWriteFn,
         write_ctx: *mut c_void,
+        cancel_flag: *const u8,
         out_prop: *mut u8,
     ) -> i32;
 
@@ -79,14 +82,30 @@ struct PipeInner {
 struct Pipe {
     inner: Mutex<PipeInner>,
     cv: Condvar,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Pipe {
-    fn new() -> Arc<Self> {
+    fn new(cancel: Option<Arc<AtomicBool>>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(PipeInner::default()),
             cv: Condvar::new(),
+            cancel,
         })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn abort(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.aborted = true;
+            st.in_eof = true;
+            self.cv.notify_all();
+        }
     }
 
     fn compact_in(st: &mut PipeInner) {
@@ -114,7 +133,7 @@ extern "C" fn pipe_read_cb(ctx: *mut c_void, buf: *mut u8, max_len: usize, err: 
         }
     };
     loop {
-        if st.aborted {
+        if st.aborted || pipe.is_cancelled() {
             unsafe { *err = 2 };
             return 0;
         }
@@ -132,8 +151,8 @@ extern "C" fn pipe_read_cb(ctx: *mut c_void, buf: *mut u8, max_len: usize, err: 
         if st.in_eof {
             return 0;
         }
-        st = match pipe.cv.wait(st) {
-            Ok(g) => g,
+        st = match pipe.cv.wait_timeout(st, Duration::from_millis(20)) {
+            Ok((g, _)) => g,
             Err(_) => {
                 unsafe { *err = 1 };
                 return 0;
@@ -153,7 +172,7 @@ extern "C" fn pipe_write_cb(ctx: *mut c_void, buf: *const u8, len: usize, err: *
     };
     let mut written = 0usize;
     while written < len {
-        if st.aborted {
+        if st.aborted || pipe.is_cancelled() {
             unsafe { *err = 2 };
             return written;
         }
@@ -166,8 +185,8 @@ extern "C" fn pipe_write_cb(ctx: *mut c_void, buf: *const u8, len: usize, err: *
             written += n;
             pipe.cv.notify_all();
         } else {
-            st = match pipe.cv.wait(st) {
-                Ok(g) => g,
+            st = match pipe.cv.wait_timeout(st, Duration::from_millis(20)) {
+                Ok((g, _)) => g,
                 Err(_) => {
                     unsafe { *err = 1 };
                     return written;
@@ -196,9 +215,10 @@ impl<W: Write> Lzma2Encoder<W> {
         dict_size: u32,
         threads: u32,
         block_size: u64,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
         let prop = lzma2_enc_prop(level, dict_size, threads, block_size)?;
-        let pipe = Pipe::new();
+        let pipe = Pipe::new(cancel);
         let pipe_bg = Arc::clone(&pipe);
 
         let handle = std::thread::Builder::new()
@@ -206,6 +226,11 @@ impl<W: Write> Lzma2Encoder<W> {
             .spawn(move || {
                 let mut out_prop = 0u8;
                 let ctx_ptr = Arc::as_ptr(&pipe_bg) as *mut c_void;
+                let cancel_ptr = pipe_bg
+                    .cancel
+                    .as_ref()
+                    .map(|f| Arc::as_ptr(f) as *const u8)
+                    .unwrap_or(std::ptr::null());
                 let res = unsafe {
                     hz_lzma2_encode_stream(
                         level,
@@ -216,6 +241,7 @@ impl<W: Write> Lzma2Encoder<W> {
                         ctx_ptr,
                         pipe_write_cb,
                         ctx_ptr,
+                        cancel_ptr,
                         &mut out_prop,
                     )
                 };
@@ -241,9 +267,21 @@ impl<W: Write> Lzma2Encoder<W> {
         self.prop
     }
 
+    fn cancelled(&self) -> Option<io::Error> {
+        if self.pipe.is_cancelled() {
+            self.pipe.abort();
+            Some(io::Error::other("cancelled"))
+        } else {
+            None
+        }
+    }
+
     fn drain_output(&mut self, block_until_done: bool) -> io::Result<()> {
         let mut tmp = Vec::new();
         loop {
+            if let Some(e) = self.cancelled() {
+                return Err(e);
+            }
             tmp.clear();
             let (done, err_opt) = {
                 let mut st = self
@@ -285,7 +323,7 @@ impl<W: Write> Lzma2Encoder<W> {
                 .lock()
                 .map_err(|_| io::Error::other("LZMA2 pipe lock poisoned"))?;
             if st.out_buf.len() == st.out_pos && !st.enc_done {
-                drop(self.pipe.cv.wait(st));
+                drop(self.pipe.cv.wait_timeout(st, Duration::from_millis(20)));
             }
         }
     }
@@ -318,6 +356,9 @@ impl<W: Write> Write for Lzma2Encoder<W> {
         }
         let mut pushed = 0usize;
         while pushed < buf.len() {
+            if let Some(e) = self.cancelled() {
+                return Err(e);
+            }
             self.drain_output(false)?;
             let mut st = self
                 .pipe
@@ -339,7 +380,7 @@ impl<W: Write> Write for Lzma2Encoder<W> {
                 drop(st);
                 continue;
             } else {
-                drop(self.pipe.cv.wait(st));
+                drop(self.pipe.cv.wait_timeout(st, Duration::from_millis(20)));
             }
         }
         self.drain_output(false)?;
@@ -472,7 +513,7 @@ mod tests {
             data.extend_from_slice(format!("hyperzip-lzma2-line-{i:08x}\n").as_bytes());
         }
 
-        let mut enc = Lzma2Encoder::new(Vec::new(), 5, 0, 4, 0).expect("enc create");
+        let mut enc = Lzma2Encoder::new(Vec::new(), 5, 0, 4, 0, None).expect("enc create");
         let prop = enc.properties();
         enc.write_all(&data).expect("enc write");
         let compressed = enc.finish().expect("enc finish");

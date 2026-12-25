@@ -14,6 +14,9 @@ use anyhow::Result;
 use clap::Parser;
 use cli::args::Cli;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     commands::run(cli)

@@ -135,8 +135,13 @@ impl Lzma2Options {
     /// Encoding returns an invalid-input error for dictionary sizes above 1073741823 bytes
     /// on 64-bit targets or 268435454 bytes on 32-bit targets.
     pub fn set_dictionary_size(&mut self, dict_size: u32) {
-        self.options.lzma_options.dict_size =
-            dict_size.clamp(lzma_rust2::DICT_SIZE_MIN, lzma_rust2::DICT_SIZE_MAX);
+        let dict_size = dict_size.clamp(lzma_rust2::DICT_SIZE_MIN, lzma_rust2::DICT_SIZE_MAX);
+        self.options.lzma_options.dict_size = dict_size;
+        if let Some(chunk) = self.options.chunk_size {
+            if chunk.get() < dict_size as u64 {
+                self.options.chunk_size = NonZeroU64::new(dict_size as u64);
+            }
+        }
     }
 
     /// Sets the nice length of a match.

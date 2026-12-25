@@ -68,15 +68,31 @@ impl HyperZipApp {
                                     } else {
                                         String::new()
                                     };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.1}% · {:.1} MB/s{}",
-                                            p.percent,
-                                            p.speed_bytes_per_sec / (1024.0 * 1024.0),
-                                            vol_hint
-                                        ))
-                                        .small()
-                                        .color(pal.text_muted),
+                                    let metrics = format!(
+                                        "{:.1}% · {:.1} MB/s{}",
+                                        p.percent,
+                                        p.speed_bytes_per_sec / (1024.0 * 1024.0),
+                                        vol_hint
+                                    );
+                                    // Fixed-width slot: the sample text changes width as digits
+                                    // change, which shifted every following widget.
+                                    let (slot, _) = ui.allocate_exact_size(
+                                        egui::vec2(190.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let galley = ui.painter().layout_no_wrap(
+                                        metrics,
+                                        egui::FontId::monospace(10.0),
+                                        pal.text_muted,
+                                    );
+                                    let pos = egui::pos2(
+                                        slot.left(),
+                                        slot.center().y - galley.size().y * 0.5,
+                                    );
+                                    ui.painter().with_clip_rect(slot).galley(
+                                        pos,
+                                        galley,
+                                        pal.text_muted,
                                     );
                                 }
                                 ui.add(

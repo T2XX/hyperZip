@@ -42,6 +42,9 @@ pub fn extract_zip(
             let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
             if file_size > 0 && file_size <= 4 * 1024 * 1024 * 1024 {
                 if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                    // Kick off async kernel read-ahead of the mapped archive while we
+                    // parse the central directory and pre-create directories.
+                    hyperzip_win::fs_io::prefetch_mmap_slice(&mmap[..]);
                     if let Ok(mut za) = ZipArchive::new(Cursor::new(&mmap[..])) {
                         let mut any_encrypted = false;
                         let mut raw_names = Vec::with_capacity(za.len());
@@ -167,6 +170,8 @@ pub fn extract_zip(
                             let pool = build_hybrid_thread_pool(opts.threads, opts.core_mode)?;
                             let processed_entries = Arc::new(AtomicUsize::new(0));
                             let processed_bytes = Arc::new(AtomicU64::new(0));
+                            let report_bytes = Arc::new(AtomicU64::new(0));
+                            let parallel_last_emit = Arc::new(Mutex::new(None::<Instant>));
                             let extracted_files = Arc::new(AtomicUsize::new(0));
                             let skipped_corrupt: Arc<Mutex<Vec<CorruptEntryReport>>> =
                                 Arc::new(Mutex::new(Vec::new()));
@@ -180,8 +185,20 @@ pub fn extract_zip(
                                     .try_for_each(|item| -> HyperResult<()> {
                                         cancel.check()?;
                                         let raw_slice = &mmap_slice[item.data_start..item.data_end];
+                                        let stream_prog = progress.map(|cb| SliceStreamProgress {
+                                            report_bytes: Arc::clone(&report_bytes),
+                                            total_bytes: total_bytes_expected,
+                                            total_entries: total_items,
+                                            start,
+                                            last_emit: Arc::clone(&parallel_last_emit),
+                                            cb: cb.clone(),
+                                        });
                                         let res = extract_single_zip_slice(
-                                            item, raw_slice, &guard, cancel,
+                                            item,
+                                            raw_slice,
+                                            &guard,
+                                            cancel,
+                                            stream_prog.as_ref(),
                                         );
 
                                         match res {
@@ -190,13 +207,30 @@ pub fn extract_zip(
                                                 let done_entries = processed_entries
                                                     .fetch_add(1, Ordering::Relaxed)
                                                     + 1;
-                                                let done_bytes = processed_bytes
-                                                    .fetch_add(written, Ordering::Relaxed)
-                                                    + written;
+                                                processed_bytes
+                                                    .fetch_add(written, Ordering::Relaxed);
+                                                let done_bytes =
+                                                    report_bytes.load(Ordering::Relaxed);
                                                 if let Some(cb) = progress {
-                                                    if done_entries.is_multiple_of(32)
-                                                        || done_entries == total_items
+                                                    let now = Instant::now();
+                                                    let mut due =
+                                                        done_entries == total_items;
                                                     {
+                                                        let mut guard =
+                                                            parallel_last_emit.lock().unwrap();
+                                                        let window = match *guard {
+                                                            None => true,
+                                                            Some(t) => {
+                                                                now.duration_since(t)
+                                                                    >= crate::progress::PROGRESS_EMIT_INTERVAL
+                                                            }
+                                                        };
+                                                        if due || window {
+                                                            *guard = Some(now);
+                                                            due = true;
+                                                        }
+                                                    }
+                                                    if due {
                                                         let elapsed = start
                                                             .elapsed()
                                                             .as_secs_f64()
@@ -289,14 +323,114 @@ pub fn extract_zip(
     )
 }
 
+pub(super) struct SliceStreamProgress {
+    report_bytes: Arc<AtomicU64>,
+    total_bytes: u64,
+    total_entries: usize,
+    start: Instant,
+    last_emit: Arc<Mutex<Option<Instant>>>,
+    cb: ProgressCallback,
+}
+
+struct SliceProgressReader<'a, R: Read> {
+    inner: R,
+    prog: &'a SliceStreamProgress,
+    item_name: &'a str,
+}
+
+impl<R: Read> Read for SliceProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let s = self.prog;
+            let done_bytes = s.report_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            let now = Instant::now();
+            let mut due = false;
+            {
+                let mut guard = s.last_emit.lock().unwrap();
+                let window = match *guard {
+                    None => true,
+                    Some(t) => now.duration_since(t) >= crate::progress::PROGRESS_EMIT_INTERVAL,
+                };
+                if window {
+                    *guard = Some(now);
+                    due = true;
+                }
+            }
+            if due {
+                let elapsed = s.start.elapsed().as_secs_f64().max(0.001);
+                (s.cb)(ProgressEvent {
+                    stage: "extract-parallel".to_string(),
+                    current_item: self.item_name.to_string(),
+                    processed_entries: 0,
+                    total_entries: s.total_entries,
+                    processed_bytes: done_bytes,
+                    total_bytes: s.total_bytes,
+                    speed_bytes_per_sec: (done_bytes as f64) / elapsed,
+                    percent: if s.total_bytes > 0 {
+                        (done_bytes as f32 / s.total_bytes as f32 * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    },
+                    current_volume: 0,
+                    total_volumes: 0,
+                });
+            }
+        }
+        Ok(n)
+    }
+}
+
 pub(super) fn extract_single_zip_slice(
     item: &MmapZipWorkItem,
     raw_compressed: &[u8],
     guard: &ZipBombGuard,
     cancel: &CancelToken,
+    stream: Option<&SliceStreamProgress>,
 ) -> HyperResult<u64> {
     let mut out_file = hyperzip_win::fs_io::create_preallocated_file(&item.out_path, item.size)?;
     let mut crc = crc32fast::Hasher::new();
+
+    // Small files (< 64 KiB, typically NTFS-resident): decode into one bounded buffer
+    // and issue a single WriteFile instead of multiple 64 KiB streaming writes.
+    if item.size < hyperzip_win::fs_io::PREALLOCATE_MIN_BYTES {
+        let limit = item.size.saturating_add(1);
+        let buf: Vec<u8> = match item.method {
+            CompressionMethod::Deflated => {
+                read_small_zip_entry(flate2::read::DeflateDecoder::new(raw_compressed), limit)?
+            }
+            CompressionMethod::Zstd => {
+                let decoder = zstd::stream::read::Decoder::new(raw_compressed)
+                    .map_err(|e| HyperError::Codec(format!("Zstd init failed: {e}")))?;
+                read_small_zip_entry(decoder, limit)?
+            }
+            CompressionMethod::Bzip2 => {
+                read_small_zip_entry(bzip2::read::BzDecoder::new(raw_compressed), limit)?
+            }
+            CompressionMethod::Stored => raw_compressed.to_vec(),
+            other => {
+                return Err(HyperError::Codec(format!(
+                    "Unsupported ZIP parallel compression method {:?} on '{}'",
+                    other, item.decoded_path
+                )));
+            }
+        };
+        let written = buf.len() as u64;
+        guard.record_written_bytes(&item.decoded_path, written, written, item.compressed_size)?;
+        crc.update(&buf);
+        out_file.write_all(&buf)?;
+        if let Some(s) = stream {
+            s.report_bytes.fetch_add(written, Ordering::Relaxed);
+        }
+        let actual_crc = crc.finalize();
+        if item.crc32 != 0 && actual_crc != item.crc32 {
+            return Err(HyperError::CorruptedArchive(format!(
+                "CRC32 mismatch on '{}' (expected {:08x}, got {:08x})",
+                item.decoded_path, item.crc32, actual_crc
+            )));
+        }
+        return Ok(written);
+    }
 
     let written: u64 = match item.method {
         CompressionMethod::Stored => {
@@ -308,44 +442,93 @@ pub(super) fn extract_single_zip_slice(
             )?;
             out_file.write_all(raw_compressed)?;
             crc.update(raw_compressed);
+            if let Some(s) = stream {
+                s.report_bytes
+                    .fetch_add(raw_compressed.len() as u64, Ordering::Relaxed);
+            }
             raw_compressed.len() as u64
         }
         CompressionMethod::Deflated => {
             let mut decoder = flate2::read::DeflateDecoder::new(raw_compressed);
-            stream_copy_guarded(
-                &mut decoder,
-                &mut out_file,
-                &mut crc,
-                &item.decoded_path,
-                item.compressed_size,
-                guard,
-                cancel,
-            )?
+            match stream {
+                Some(s) => stream_copy_guarded(
+                    &mut SliceProgressReader {
+                        inner: decoder,
+                        prog: s,
+                        item_name: &item.decoded_path,
+                    },
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+                None => stream_copy_guarded(
+                    &mut decoder,
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+            }
         }
         CompressionMethod::Zstd => {
             let mut decoder = zstd::stream::read::Decoder::new(raw_compressed)
                 .map_err(|e| HyperError::Codec(format!("Zstd init failed: {e}")))?;
-            stream_copy_guarded(
-                &mut decoder,
-                &mut out_file,
-                &mut crc,
-                &item.decoded_path,
-                item.compressed_size,
-                guard,
-                cancel,
-            )?
+            match stream {
+                Some(s) => stream_copy_guarded(
+                    &mut SliceProgressReader {
+                        inner: decoder,
+                        prog: s,
+                        item_name: &item.decoded_path,
+                    },
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+                None => stream_copy_guarded(
+                    &mut decoder,
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+            }
         }
         CompressionMethod::Bzip2 => {
             let mut decoder = bzip2::read::BzDecoder::new(raw_compressed);
-            stream_copy_guarded(
-                &mut decoder,
-                &mut out_file,
-                &mut crc,
-                &item.decoded_path,
-                item.compressed_size,
-                guard,
-                cancel,
-            )?
+            match stream {
+                Some(s) => stream_copy_guarded(
+                    &mut SliceProgressReader {
+                        inner: decoder,
+                        prog: s,
+                        item_name: &item.decoded_path,
+                    },
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+                None => stream_copy_guarded(
+                    &mut decoder,
+                    &mut out_file,
+                    &mut crc,
+                    &item.decoded_path,
+                    item.compressed_size,
+                    guard,
+                    cancel,
+                )?,
+            }
         }
         other => {
             return Err(HyperError::Codec(format!(
@@ -363,6 +546,13 @@ pub(super) fn extract_single_zip_slice(
         )));
     }
     Ok(written)
+}
+
+fn read_small_zip_entry<R: Read>(reader: R, max_bytes: u64) -> HyperResult<Vec<u8>> {
+    let mut limited = reader.take(max_bytes);
+    let mut buf = Vec::with_capacity(max_bytes.saturating_sub(1) as usize);
+    limited.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 pub(super) fn stream_copy_guarded<R: Read, W: Write>(
@@ -461,9 +651,13 @@ pub(super) fn extract_zip_streaming(
 
     let len = archive.len();
     let mut raw_names = Vec::with_capacity(len);
+    let mut total_uncompressed = 0u64;
     for i in 0..len {
         if let Ok(f) = archive.by_index_raw(i) {
             raw_names.push(f.name_raw().to_vec());
+            if !f.is_dir() {
+                total_uncompressed = total_uncompressed.saturating_add(f.size());
+            }
         }
     }
     let slices: Vec<&[u8]> = raw_names.iter().map(|v| v.as_slice()).collect();
@@ -538,12 +732,23 @@ pub(super) fn extract_zip_streaming(
 
             for pwd in candidates {
                 match archive.by_index_decrypt(i, pwd.as_bytes()) {
-                    Ok(mut zf) => {
+                    Ok(zf) => {
                         let mut out =
                             hyperzip_win::fs_io::create_preallocated_file(&out_path, size)?;
                         let mut crc = crc32fast::Hasher::new();
+                        let mut reader = crate::progress::ProgressReader::new(
+                            zf,
+                            progress,
+                            "extract",
+                            &decoded_name,
+                            i + 1,
+                            len,
+                            total_bytes,
+                            total_uncompressed,
+                            start,
+                        );
                         match stream_copy_guarded(
-                            &mut zf,
+                            &mut reader,
                             &mut out,
                             &mut crc,
                             &decoded_name,
@@ -552,6 +757,7 @@ pub(super) fn extract_zip_streaming(
                             cancel,
                         ) {
                             Ok(written) => {
+                                reader.finish();
                                 working_password = Some(pwd.to_string());
                                 total_bytes += written;
                                 extracted_files += 1;
@@ -573,11 +779,22 @@ pub(super) fn extract_zip_streaming(
             }
         } else {
             match archive.by_index(i) {
-                Ok(mut zf) => {
+                Ok(zf) => {
                     let mut out = hyperzip_win::fs_io::create_preallocated_file(&out_path, size)?;
                     let mut crc = crc32fast::Hasher::new();
+                    let mut reader = crate::progress::ProgressReader::new(
+                        zf,
+                        progress,
+                        "extract",
+                        &decoded_name,
+                        i + 1,
+                        len,
+                        total_bytes,
+                        total_uncompressed,
+                        start,
+                    );
                     match stream_copy_guarded(
-                        &mut zf,
+                        &mut reader,
                         &mut out,
                         &mut crc,
                         &decoded_name,
@@ -586,6 +803,7 @@ pub(super) fn extract_zip_streaming(
                         cancel,
                     ) {
                         Ok(written) => {
+                            reader.finish();
                             total_bytes += written;
                             extracted_files += 1;
                             extracted_ok = true;
@@ -639,9 +857,17 @@ pub(super) fn extract_zip_streaming(
                 processed_entries: i + 1,
                 total_entries: len,
                 processed_bytes: total_bytes,
-                total_bytes: total_bytes.max(1),
+                total_bytes: if total_uncompressed > 0 {
+                    total_uncompressed
+                } else {
+                    total_bytes.max(1)
+                },
                 speed_bytes_per_sec: (total_bytes as f64) / elapsed,
-                percent: ((i + 1) as f32 / len.max(1) as f32 * 100.0).min(100.0),
+                percent: if total_uncompressed > 0 {
+                    (total_bytes as f32 / total_uncompressed as f32 * 100.0).min(100.0)
+                } else {
+                    ((i + 1) as f32 / len.max(1) as f32 * 100.0).min(100.0)
+                },
                 current_volume: cur_vol,
                 total_volumes: total_vols,
             });

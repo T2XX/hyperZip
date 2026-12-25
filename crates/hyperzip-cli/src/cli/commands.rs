@@ -69,8 +69,9 @@ pub(crate) enum Commands {
         /// Apply a saved compression template from hyperzip.json
         #[arg(long)]
         template: Option<String>,
-        /// Disable chunk-parallel compression of large Zstd ZIP entries (single-frame,
-        /// strict compatibility with third-party ZIP+Zstd readers; slower)
+        /// Disable large-file ZIP parallel compression: large Zstd entries fall back to
+        /// single-frame output (strict third-party ZIP+Zstd compatibility) and large Deflate
+        /// entries (>= 16 MiB) skip pigz-style multithreaded chunking
         #[arg(long)]
         no_zip_parallel: bool,
     },

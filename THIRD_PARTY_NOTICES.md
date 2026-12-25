@@ -63,6 +63,18 @@ It does **not** implement or support creating `.rar` archives.
 
 ---
 
+## libdeflater / libdeflate
+
+- `libdeflater` and `libdeflate-sys` Rust bindings: Apache License 2.0, © Adam Kewley and the `libdeflater` contributors.
+- Bundled `libdeflate` C library (statically linked for parallel ZIP Deflate compression): MIT license, Copyright 2016 Eric Biggers, Copyright 2024 Google LLC.
+
+## mimalloc (`mimalloc` / `libmimalloc-sys`)
+
+HyperZip statically links Microsoft's `mimalloc` allocator (via the `mimalloc` / `libmimalloc-sys` crates, MIT license) as the global allocator for the GUI and CLI binaries.
+Copyright (c) Microsoft Corporation. MIT license (and crate bindings © Octavian Oncescu, MIT).
+
+---
+
 ## LZMA SDK 26.00 (`hyperzip-lzma2-sys`)
 
 HyperZip includes a minimal C subset of Igor Pavlov's **LZMA SDK 26.00** (`crates/hyperzip-lzma2-sys/c/`) for native multithreaded LZMA2 compression (`Lzma2Enc` / `LzFindMt` / `MtCoder`) and decompression (`Lzma2Dec`) inside `.7z` archives.

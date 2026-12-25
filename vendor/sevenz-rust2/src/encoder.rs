@@ -324,12 +324,18 @@ pub(crate) fn add_encoder<W: Write>(
             {
                 let threads = lzma2_options.threads.max(1);
                 let dict_size = lzma2_options.options.lzma_options.dict_size;
+                let block_size = lzma2_options
+                    .options
+                    .chunk_size
+                    .map(|n| n.get())
+                    .unwrap_or(0);
                 let writer = hyperzip_lzma2_sys::Lzma2Encoder::new(
                     input,
                     lzma2_options.level,
                     dict_size,
                     threads,
-                    0,
+                    block_size,
+                    lzma2_options.cancellation.clone(),
                 )?;
                 return Ok(Encoder::Lzma2C {
                     writer: Some(writer),

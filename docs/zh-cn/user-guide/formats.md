@@ -8,10 +8,10 @@
 
 | 类别 | 支持扩展名 | 能力与特性说明 |
 | :--- | :--- | :--- |
-| **ZIP 容器（完整读写）** | `.zip` | 支持 Store / Deflate (`zlib-rs`) / Zstd / BZip2；支持 AES-256 加密、归档注释与包内增删改（临时归档重建后原子替换原文件） |
-| **7z 容器（完整读写）** | `.7z` | 支持多线程 LZMA2 / LZMA / BZip2 / PPMd / Zstd；支持 AES-256 加密、文件名/头加密与包内增删改（解包到临时目录重建后原子替换原文件） |
-| **复合零落盘流式（完整读写）** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr`, `.tar.lz4`/`.tlz4` | 管道直连编解码，**全程零中间 `.tar` 临时文件落盘** |
-| **单流压缩（完整读写）** | `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.br` | 高速单文件流式压缩与解压（含 LZ4 Frame 与 Web Brotli） |
+| **ZIP 容器（完整读写）** | `.zip` | 支持 Store / Deflate / Zstd / BZip2；未加密归档通过流式写入器直接输出（无逐条目临时 ZIP）；≤ 16 MiB 的 Deflate 文件使用 **libdeflate** 并行批压缩并与写盘重叠；≥ 16 MiB 的大文件支持 **pigz 式多线程 Deflate**（4 MiB 分块 + 32 KiB 字典延续，输出单个标准 Deflate 流）与 Zstd 分块并行压缩（默认开启，可用 `--no-zip-parallel` 关闭）；解压采用 `memmap2` + Rayon 并发直解（映射预读、< 64 KiB 小文件单次写入）并支持字节级实时进度；支持 AES-256 加密、归档注释与包内增删改（临时归档重建后原子替换原文件） |
+| **7z 容器（完整读写）** | `.7z` | 支持原生多线程 LZMA2（内置 LZMA SDK 26.00，支持压缩中即时取消与固实块字节进度）/ LZMA / BZip2 / PPMd / Zstd；解压预建目录、≤ 1 MiB 小文件批量并发写盘；支持 AES-256 加密、文件名/头加密与包内增删改（解包到临时目录重建后原子替换原文件） |
+| **复合零落盘流式（完整读写）** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr`, `.tar.lz4`/`.tlz4` | 管道直连编解码，**全程零中间 `.tar` 临时文件落盘**；`.tar.gz` 使用 **pigz 式多线程 Gzip**（自适应 128 KiB–1 MiB 分块 + 32 KiB 字典延续，输出单个标准 Gzip 成员，预设级别 `fast`=3 / `balanced`=6 / `ultra`=9）；`.tar.zst` 在 `fast` / `balanced` / `ultra` 预设（未手动指定级别、输入 > 2 MiB）自动开启 Zstd 长距离匹配（LDM，窗口按输入大小自适应，上限 128 MiB）；解压时 ≤ 1 MiB 小文件批量并发写盘 |
+| **单流压缩（完整读写）** | `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.br` | 高速单文件流式压缩与解压（含 LZ4 Frame 与 Web Brotli）；`.gz` 采用上述并行 Gzip；`.zst` 在 `fast` / `balanced` / `ultra` 预设（未手动指定级别、输入 > 2 MiB）下开启自适应窗口的 LDM 长距离匹配 |
 | **ZIP 容器格式（按扩展名/魔数直读）** | `.apk`, `.jar`, `.war`, `.epub`, `.docx`, `.xlsx`, `.pptx`, `.vsix`, `.whl`, `.nupkg`, `.xpi`, `.odt`, `.ods`, `.odp`, `.cbz`, `.crx`, `.xap`, `.kmz`, `.ipa` | 自动按 ZIP 打开与提取（含 `.z00`–`.z99` 分卷识别），不抢占系统默认打开方式 |
 | **只读归档与安装包** | `.rar`/`.cbr` (含 RAR5 加密/固实/`.partN.rar`/`.r00`–`.r99` 多卷), `.cab`, `.lzh`/`.lha`, `.ar`/`.a`/`.lib`, `.deb`, `.cpio`, `.rpm`, `.msi`/`.msp`/`.mst`/`.cfb` (MSI `File`/`Directory`/`Component` 精确安装目录树 + 内嵌/外部 CAB；通用 CFB 回退视图), `.exe` (7z/RAR/ZIP SFX 自解压、**NSIS / Inno Setup 逐文件目录树还原**) | 支持直接浏览目录结构、解压提取、安全校验与内置轻量预览 |
 | **只读系统镜像** | `.iso` (**UDF ECMA-167** + ISO 9660 + Joliet), `.wim`/`.esd`/`.swm`, `.dmg`, `.vhd`, `.vhdx` | 优先解析 UDF 以完整支持 Win10/11 及 >4GB 镜像，支持浏览、提取与轻量预览 |
@@ -37,6 +37,8 @@
 5. 通用 / 未知文件
 6. 已压缩媒体与归档（统一置于固实流末尾）
 
+排序键依次为：**目录优先 → 类型分组 → 扩展名 → 文件名（不含目录）→ 完整路径**。按文件名排序一级会把分散在不同子目录中的同系列文件（如 `chunk.001`、`chunk.002`）排在一起，进一步提升固实字典命中率。
+
 ### 2.3 Smart Extract（智能解压）
 解压前检查归档顶层结构，避免把散落文件直接铺满目标目录：
 - **单一根目录或单文件**：直接解压至目标目录，避免生成多余的嵌套文件夹。
@@ -56,7 +58,7 @@
 ## 4. 分卷、容错与数据恢复
 
 - **分卷与免拼接直读**：支持 `100MB` / `500MB` / `2GB` / `4GB` / `FAT32` 或自定义大小分卷；打开多卷归档时透明串联直读，**无需预先手动合并**。
-- **标准 PAR2 2.0 恢复集 (`.par2`)**：按切片生成 Reed-Solomon 恢复卷（`.par2` 索引 + `.volXX+YY.par2`），可从损坏或缺失中重建数据文件；CLI（`hzip par2 create` / `verify` / `repair`）与 GUI 的“完整性健康度”面板均支持。
+- **标准 PAR2 2.0 恢复集 (`.par2`)**：按切片生成 Reed-Solomon 恢复卷（`.par2` 索引 + `.volXX+YY.par2`），可从损坏或缺失中重建数据文件；CLI（`hzip par2 create` / `verify` / `repair`）与 GUI 的“完整性健康度”面板均支持。大样本（总输入 ≥ 256 MiB 且恢复块 ≥ 32）自动使用 **D3D12 GPU 计算着色器**加速恢复块生成与修复，显卡不可用或低于阈值时自动回退 CPU；可用 `hzip par2 create --no-gpu` 强制 CPU 路径。
 - **损坏归档抢救**：
   - 提供 `strict`（严格报错）、`skip-corrupt`（跳过坏块）、`best-effort`（尽最大努力提取）三种容错策略；
   - 针对 `.zip` 中央目录损坏的极端情况，内置原始 `PK\x03\x04` 局部文件头扫描器，可直接抢救归档内未受损条目。

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "hzip",
-    version = "2.0.1",
+    version = "2.0.2",
     about = "HyperZip  — Ultra-fast native Rust multi-format archiver for Windows",
     long_about = None
 )]
@@ -234,6 +234,9 @@ pub(crate) enum Par2Cmd {
         /// Output index path (default: <first file>.par2)
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
+        /// Disable DX12 GPU acceleration for recovery block generation
+        #[arg(long)]
+        no_gpu: bool,
     },
     /// Verify data files against a PAR2 recovery set
     Verify { par2: PathBuf },

@@ -18,6 +18,7 @@ use hyperzip_win::cpu::{
     apply_current_thread_core_mode, detect_cpu_topology, effective_thread_count, CoreMode,
     CpuTopology,
 };
+use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::io::Write;
 use std::path::PathBuf;
@@ -41,6 +42,40 @@ pub fn build_hybrid_thread_pool(
         })
         .build()
         .map_err(|e| HyperError::Codec(format!("Failed to build Rayon thread pool: {e}")))
+}
+
+/// Maximum entry size buffered for parallel small-file extraction writes.
+pub const PARALLEL_WRITE_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Flush the buffered-write batch after this many entries.
+pub const PARALLEL_WRITE_BATCH_FILES: usize = 512;
+/// Flush the buffered-write batch after this many raw bytes.
+pub const PARALLEL_WRITE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// A fully decompressed small entry awaiting concurrent disk write.
+pub struct BufferedExtractFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub data: Vec<u8>,
+}
+
+/// Flush buffered small entries concurrently: each worker performs
+/// `CreateFile` + `SetEndOfFile` preallocation + write + close in parallel,
+/// amortizing NTFS metadata and handle overhead across the thread pool.
+pub fn flush_buffered_writes(
+    pool: &ThreadPool,
+    batch: &mut Vec<BufferedExtractFile>,
+) -> HyperResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let files = std::mem::take(batch);
+    pool.install(|| {
+        files.par_iter().try_for_each(|f| -> HyperResult<()> {
+            let mut out = hyperzip_win::fs_io::create_preallocated_file(&f.path, f.size)?;
+            out.write_all(&f.data)?;
+            Ok(())
+        })
+    })
 }
 
 /// Work unit passing through the 4-stage lock-free extraction pipeline.

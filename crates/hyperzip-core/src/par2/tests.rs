@@ -100,3 +100,99 @@ fn par2_create_verify_repair_roundtrip() {
     let v3 = verify_par2(&par2_index).unwrap();
     assert!(v3.complete);
 }
+
+#[cfg(windows)]
+#[test]
+fn par2_gpu_create_matches_cpu() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.bin");
+    let data: Vec<u8> = (0..6 * 1024 * 1024usize)
+        .map(|i| ((i.wrapping_mul(2654435761) >> 17) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&src, &data).unwrap();
+
+    let gpu_index = dir.path().join("gpu.par2");
+    let gpu_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = gpu_events.clone();
+    let cb: crate::types::ProgressCallback = Arc::new(move |ev: crate::types::ProgressEvent| {
+        events_clone.lock().unwrap().push(ev.current_item);
+    });
+    let gpu_opts = Par2CreateOptions {
+        redundancy_percent: 100,
+        block_count: Some(24),
+        recovery_block_count: Some(16),
+        use_gpu: true,
+        ..Default::default()
+    };
+    let gpu_created = create_par2(
+        std::slice::from_ref(&src),
+        &gpu_index,
+        &gpu_opts,
+        &CancelToken::new(),
+        Some(&cb),
+    )
+    .unwrap();
+
+    let cpu_index = dir.path().join("cpu.par2");
+    let cpu_opts = Par2CreateOptions {
+        use_gpu: false,
+        ..gpu_opts
+    };
+    let cpu_created = create_par2(
+        std::slice::from_ref(&src),
+        &cpu_index,
+        &cpu_opts,
+        &CancelToken::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(gpu_created.slice_size, cpu_created.slice_size);
+    assert_eq!(gpu_created.recovery_slices, cpu_created.recovery_slices);
+    assert_eq!(
+        gpu_created.volume_paths.len(),
+        cpu_created.volume_paths.len()
+    );
+    for (g, c) in gpu_created
+        .volume_paths
+        .iter()
+        .zip(&cpu_created.volume_paths)
+    {
+        assert_eq!(std::fs::read(g).unwrap(), std::fs::read(c).unwrap());
+    }
+
+    let used_gpu = gpu_events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|item| item.contains("(GPU)"));
+    if !used_gpu {
+        eprintln!("GPU path unavailable; fallback matched CPU output");
+    }
+
+    // Corrupt 16 of 24 slices and repair through the GPU RHS + solve path.
+    let slice_size = gpu_created.slice_size as usize;
+    let mut damaged = data.clone();
+    damaged[..16 * slice_size].fill(0xAA);
+    std::fs::write(&src, &damaged).unwrap();
+
+    let repair_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let repair_clone = repair_events.clone();
+    let rcb: crate::types::ProgressCallback = Arc::new(move |ev: crate::types::ProgressEvent| {
+        repair_clone.lock().unwrap().push(ev.current_item);
+    });
+    let repaired = repair_par2(&gpu_index, None, &CancelToken::new(), Some(&rcb)).unwrap();
+    assert!(!repaired.already_complete);
+    assert_eq!(repaired.repaired_files, 1);
+    assert_eq!(repaired.reconstructed_slices, 16);
+    assert_eq!(std::fs::read(&src).unwrap(), data);
+
+    let repair_gpu = repair_events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|item| item.contains("(GPU)"));
+    eprintln!("create_gpu={used_gpu} repair_gpu={repair_gpu}");
+    assert_eq!(repair_gpu, used_gpu);
+}

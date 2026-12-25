@@ -58,8 +58,10 @@ hzip a out.zip ./extra -u --codec auto
 | `-x` / `--exclude <PATTERN>` | 排除匹配的文件/目录（支持逗号分隔或重复传入，如 `-x target/,node_modules/,.git/,*.tmp`） |
 | `--gitignore` | 自动加载输入目录下的 `.gitignore` 忽略规则 |
 | `--template <NAME>` | 应用保存在 `hyperzip.json` 中的压缩模板 |
-| `--no-zip-parallel` | 关闭大型 Zstd ZIP 条目的分块并行压缩（改为单帧写入，兼容第三方 ZIP+Zstd 读取器，速度较慢） |
+| `--no-zip-parallel` | 关闭 ZIP 大文件并行压缩：大型 Zstd 条目回退为单帧单线程写入（严格兼容第三方 ZIP+Zstd 读取器），≥ 16 MiB 的 Deflate 条目也不再使用 pigz 式多线程分块压缩（输出仍为单个标准 Deflate 流） |
 | `--json` | 输出 NDJSON 结构化进度事件，便于外部脚本或程序解析 |
+
+> `--preset` 在不同格式下的默认级别：`.gz` / `.tar.gz` 为 `3 / 6 / 9`（`fast` / `balanced` / `ultra`）；`.zst` / `.tar.zst` 为 `1 / 9 / 19`，且未显式指定 `--level`、输入大于 2 MiB 时自动开启自适应窗口（上限 128 MiB）的 Zstd 长距离匹配；`.7z` 等其余格式为 `3 / 9 / 19`。
 
 ---
 
@@ -301,9 +303,13 @@ hzip par2 verify backup.zip.par2
 
 # 修复缺失或损坏的数据文件（默认原地修复，可用 -o 输出到新目录；修复后仍有文件未通过校验返回 2）
 hzip par2 repair backup.zip.par2
+
+# 强制使用 CPU 生成恢复块（关闭 D3D12 GPU 加速）
+hzip par2 create backup.zip -r 10 --no-gpu
 ```
 
 > `par2 create -r` 取值范围 `1–100`；`--recovery-blocks` 优先于 `-r`，`--blocks` 用于固定每个文件的源切片数。
+> 恢复块生成与修复在总输入 ≥ 256 MiB、恢复块 ≥ 32 且工作量达到阈值时自动启用 D3D12 GPU 加速（进度事件带 `(GPU)` 标记）；无可用 GPU 或任一 GPU 步骤失败时自动回退 CPU。`--no-gpu` 可强制仅用 CPU。
 
 ---
 

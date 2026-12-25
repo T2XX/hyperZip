@@ -21,6 +21,8 @@ impl HyperZipApp {
         let mut cancel_shutdown = false;
         let mut clear_finished = false;
         let mut footer_close = false;
+        let mut pending_remove: Option<u64> = None;
+        let mut pending_cancel: Option<u64> = None;
         let lang = self.config.language;
         let pal = theme::palette(&self.config, self.is_dark(), self.translucent_active);
         let modal_w = theme::modal_width(ctx, 820.0);
@@ -183,7 +185,7 @@ impl HyperZipApp {
                             return;
                         }
 
-                        for task_idx in 0..self.queue.len() {
+                        for (task_idx, _) in self.queue.iter().enumerate() {
                             let (label, state_str, state_color) = {
                                 let task = &self.queue[task_idx];
                                 let label = task.op.label(lang);
@@ -274,7 +276,7 @@ impl HyperZipApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.remove_task(task_id);
+                                                    pending_remove = Some(task_id);
                                                 }
                                                 if is_finished
                                                     && result_path.is_some()
@@ -305,7 +307,7 @@ impl HyperZipApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.cancel_task(task_id);
+                                                    pending_cancel = Some(task_id);
                                                 }
                                                 theme::state_chip(
                                                     ui,
@@ -318,32 +320,54 @@ impl HyperZipApp {
                                     });
 
                                     let task = &self.queue[task_idx];
-                                    if let Some(ref p) = task.progress {
-                                        if task.state == QueueTaskState::Running {
-                                            // Thin track only (`.hz-queue-progress-track`);
-                                            // the numeric readout lives in the msg row.
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::ProgressBar::new(
-                                                    (p.percent / 100.0).clamp(0.0, 1.0),
-                                                )
+                                    if task.state == QueueTaskState::Running {
+                                        let percent = task
+                                            .progress
+                                            .as_ref()
+                                            .map(|p| p.percent)
+                                            .unwrap_or(0.0)
+                                            .clamp(0.0, 100.0);
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(percent / 100.0)
                                                 .desired_height(6.0)
                                                 .fill(pal.accent)
                                                 .corner_radius(egui::CornerRadius::same(
                                                     pal.radius_xs,
                                                 )),
-                                            );
+                                        );
+                                        let mut parts = vec![format!("{percent:.1}%")];
+                                        if let Some(ref p) = task.progress {
+                                            if p.total_bytes > 0 {
+                                                parts.push(format!(
+                                                    "{} / {}",
+                                                    fmt_bytes(p.processed_bytes),
+                                                    fmt_bytes(p.total_bytes)
+                                                ));
+                                            } else if p.processed_bytes > 0 {
+                                                parts.push(fmt_bytes(p.processed_bytes));
+                                            }
+                                            if p.speed_bytes_per_sec > 1.0 {
+                                                parts.push(format!(
+                                                    "{}/s",
+                                                    fmt_bytes(p.speed_bytes_per_sec as u64)
+                                                ));
+                                            }
+                                            if !p.current_item.is_empty() {
+                                                parts.push(p.current_item.clone());
+                                            }
                                         }
-                                        if !p.current_item.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{:.1}% • {}",
-                                                    p.percent, p.current_item
-                                                ))
-                                                .size(11.0)
-                                                .weak(),
-                                            );
+                                        if let Some(started) = task.started_at {
+                                            let secs = started.elapsed().as_secs();
+                                            parts.push(format!(
+                                                "{:02}:{:02}",
+                                                secs / 60,
+                                                secs % 60
+                                            ));
                                         }
+                                        ui.label(
+                                            RichText::new(parts.join(" • ")).size(11.0).weak(),
+                                        );
                                     } else if let Some(ref msg) = task.result_message {
                                         ui.label(RichText::new(msg).size(11.0).weak());
                                     }
@@ -369,6 +393,12 @@ impl HyperZipApp {
 
         if cancel_shutdown {
             self.cancel_pending_shutdown();
+        }
+        if let Some(id) = pending_cancel {
+            self.cancel_task(id);
+        }
+        if let Some(id) = pending_remove {
+            self.remove_task(id);
         }
         if clear_finished {
             self.clear_finished();

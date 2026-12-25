@@ -8,10 +8,10 @@ Overview of the 30 archive and image formats supported by **HyperZip**, smart co
 
 | Category | Extensions | Capabilities |
 | :--- | :--- | :--- |
-| **ZIP container (R/W)** | `.zip` | Store / Deflate (`zlib-rs`) / Zstd / BZip2; AES-256, archive comments, and in-archive add/delete (rebuilds a temporary archive, then atomically replaces the original) |
-| **7z container (R/W)** | `.7z` | Multithreaded LZMA2 / LZMA / BZip2 / PPMd / Zstd; AES-256, header encryption, and in-archive add/delete (extracts to temp, rebuilds, then atomically replaces the original) |
-| **Streaming compound (R/W)** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr`, `.tar.lz4`/`.tlz4` | Direct pipeline streaming with **zero intermediate `.tar` temp files** |
-| **Single-stream (R/W)** | `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.br` | High-speed streaming compression/decompression (including LZ4 Frame & Brotli) |
+| **ZIP container (R/W)** | `.zip` | Store / Deflate / Zstd / BZip2; unencrypted archives are written through a streaming writer (no per-entry temp ZIPs); files ≤ 16 MiB use parallel **libdeflate** batches overlapped with archive writes; files ≥ 16 MiB support **pigz-style multithreaded Deflate** (4 MiB chunks + 32 KiB dictionary carry-over producing one standard Deflate stream) and chunked parallel Zstd (enabled by default, disable with `--no-zip-parallel`); `memmap2` + Rayon parallel extraction with mmap read-ahead, single-write handling for entries < 64 KiB, disk preallocation, and byte-level live progress; AES-256, archive comments, and in-archive add/delete (rebuilds a temporary archive, then atomically replaces the original) |
+| **7z container (R/W)** | `.7z` | Native multithreaded LZMA2 (bundled LZMA SDK 26.00, supports prompt cancellation mid-compression and byte-level solid-block progress) / LZMA / BZip2 / PPMd / Zstd; pre-creates directories on extract with buffered parallel batch writes for files ≤ 1 MiB; AES-256, header encryption, and in-archive add/delete (extracts to temp, rebuilds, then atomically replaces the original) |
+| **Streaming compound (R/W)** | `.tar`, `.tar.zst`/`.tzst`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.br`/`.tbr`, `.tar.lz4`/`.tlz4` | Direct pipeline streaming with **zero intermediate `.tar` temp files**; `.tar.gz` uses **pigz-style multithreaded Gzip** (adaptive 128 KiB–1 MiB chunks + 32 KiB dictionary carry-over, one standard Gzip member; preset levels `fast`=3 / `balanced`=6 / `ultra`=9); `.tar.zst` enables Zstd long-distance matching (LDM) in `fast` / `balanced` / `ultra` presets (no custom level, input > 2 MiB) with a window sized to the input (up to 128 MiB); buffered parallel batch writes for files ≤ 1 MiB on extract |
+| **Single-stream (R/W)** | `.gz`, `.zst`, `.xz`, `.bz2`, `.lz4`, `.br` | High-speed streaming compression/decompression (including LZ4 Frame & Brotli); `.gz` uses the parallel Gzip writer above; `.zst` enables adaptive-window LDM in `fast` / `balanced` / `ultra` presets (no custom level, input > 2 MiB) |
 | **ZIP containers (read by ext/magic)** | `.apk`, `.jar`, `.war`, `.epub`, `.docx`, `.xlsx`, `.pptx`, `.vsix`, `.whl`, `.nupkg`, `.xpi`, `.odt`, `.ods`, `.odp`, `.cbz`, `.crx`, `.xap`, `.kmz`, `.ipa` | Handled as ZIP (including `.z00`–`.z99` splits) without hijacking system file associations |
 | **Read-only archives & installers** | `.rar`/`.cbr` (RAR5 encrypted/solid/`.partN.rar`/`.r00`–`.r99` multi-volume), `.cab`, `.lzh`/`.lha`, `.ar`/`.a`/`.lib`, `.deb`, `.cpio`, `.rpm`, `.msi`/`.msp`/`.mst`/`.cfb` (MSI `File`/`Directory`/`Component` exact install tree, embedded/external CABs; generic CFB fallback), `.exe` (7z/RAR/ZIP SFX, **NSIS / Inno Setup per-file directory tree reconstruction**) | Browse, extract, verify, and preview |
 | **Read-only images** | `.iso` (**UDF ECMA-167** + ISO 9660 + Joliet), `.wim`/`.esd`/`.swm`, `.dmg`, `.vhd`, `.vhdx` | Prefers UDF for Win10/11 & >4GB ISOs; browse, extract, and preview |
@@ -41,6 +41,8 @@ When creating solid `.7z` archives, inputs are grouped by type to maximize LZMA2
 5. Generic / unknown files
 6. Already-compressed media and archives (always placed at the end of the solid stream)
 
+The full sort order is: **directories first → cluster group → extension → base filename (without directory) → full archive path**. Sorting by base filename brings same-series files in different subfolders (e.g. `chunk.001`, `chunk.002`) next to each other for better solid-dictionary matches.
+
 ### 2.3 Smart Extract
 
 Before extracting, HyperZip inspects the archive's top-level layout so loose files never scatter across the target folder:
@@ -62,7 +64,7 @@ Before extracting, HyperZip inspects the archive's top-level layout so loose fil
 ## 4. Volumes, Fault Tolerance & Recovery
 
 - **Volumes & direct read**: split by `100MB` / `500MB` / `2GB` / `4GB` / `FAT32` or a custom size; multi-volume archives open transparently **without manual pre-joining**.
-- **Standard PAR2 2.0 recovery sets (`.par2`)**: slice-level Reed-Solomon parity (`.par2` index + `.volXX+YY.par2` volumes) that reconstructs damaged or missing data files; available from the CLI (`hzip par2 create` / `verify` / `repair`) and the GUI's Integrity Health panel.
+- **Standard PAR2 2.0 recovery sets (`.par2`)**: slice-level Reed-Solomon parity (`.par2` index + `.volXX+YY.par2` volumes) that reconstructs damaged or missing data files; available from the CLI (`hzip par2 create` / `verify` / `repair`) and the GUI's Integrity Health panel. Larger workloads (total input ≥ 256 MiB with ≥ 32 recovery blocks) use a **D3D12 GPU compute shader** to accelerate recovery-block generation and repair, falling back to CPU automatically when no suitable GPU is available or below the thresholds; pass `hzip par2 create --no-gpu` to force the CPU path.
 - **Corrupt archive salvage**:
   - Three fault policies: `strict` (fail), `skip-corrupt` (skip bad blocks), and `best-effort` (extract as much as possible);
   - For a damaged `.zip` central directory, a raw `PK\x03\x04` local-header scanner salvages the intact entries.

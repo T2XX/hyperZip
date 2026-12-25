@@ -44,11 +44,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: portable
-      - name: Build GUI (static CRT) & CLI & Shell DLL
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
+      - name: Build GUI & CLI & Shell DLL (fat-LTO + static CRT)
+        shell: pwsh
+        run: cargo build --release -p hyperzip-gui -p hyperzip-cli -p hyperzip-shell
       - name: Package portable zip
         shell: pwsh
         run: |

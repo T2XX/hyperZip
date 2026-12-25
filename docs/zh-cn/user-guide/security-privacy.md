@@ -9,7 +9,7 @@
 ### 1.1 MotW（Mark of the Web）安全标记继承
 Windows 浏览器下载的压缩包会自动附带 NTFS 备用数据流 `:Zone.Identifier`（通常包含 `ZoneId=3`）。若解压工具丢失该标记，Windows SmartScreen 与 Office 受保护视图会被绕过。
 
-- **默认行为**：`propagate_motw` 默认为 `true`。解压时 HyperZip 读取源压缩包的 `:Zone.Identifier` 并透传写入解压出的每一个文件。
+- **默认行为**：`propagate_motw` 默认为 `true`。解压时 HyperZip 读取源压缩包的 `:Zone.Identifier` 并透传写入解压出的每一个文件（通过 Rayon 多线程并发写入 ADS，大量小文件场景开销更低）。
 - **降级保护**：在 FAT32 / exFAT 等不支持 NTFS ADS 的卷上自动跳过，不会中断正常解压。
 - **告警提示**：当源压缩包来自 Internet (`ZoneId=3`) 或受限站点 (`ZoneId=4`) 时，解压报告 `warnings` 会记录已透传的文件数量。
 - **CLI 控制**：如需显式关闭，可使用 `hzip x archive.zip --no-motw`。
@@ -34,8 +34,8 @@ HyperZip 通过运行时动态加载（`LoadLibraryW`）接入 Windows 原生反
   - 自动定位 `%ProgramFiles%\Windows Defender\MpCmdRun.exe`（及 `ProgramData\Microsoft\Windows Defender\Platform` 最新版本）。
   - 执行 `MpCmdRun.exe -Scan -ScanType 3 -File <archive> -DisableRemediation`，仅报告威胁并中止解压，不会静默删除用户的原始压缩包。
 - **Windows AMSI 内存流式扫描（`amsi_scan_enabled` / `--amsi-scan`）**
-  - 动态加载 `amsi.dll` 调用 `AmsiInitialize` / `AmsiScanBuffer`，对 ≤ 16 MiB 的解压文件缓冲区进行扫描。
-  - 若检测到威胁，立即删除该落地文件并返回 `ThreatDetected` 错误。
+  - 动态加载 `amsi.dll`；模块句柄、导出函数表与 `AmsiInitialize` 上下文在进程内初始化一次并缓存复用，每次扫描仅创建/关闭独立会话（Session）后调用 `AmsiScanBuffer`，避免逐文件重复加载 DLL 与初始化上下文的开销。
+  - 对 ≤ 16 MiB 的解压文件缓冲区进行扫描；若检测到威胁，立即删除该落地文件并返回 `ThreatDetected` 错误。
 
 ---
 

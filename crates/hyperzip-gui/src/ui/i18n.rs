@@ -102,6 +102,7 @@ pub enum Msg {
     PresetDetailUltra,
     PresetDetailCustom,
     LabelZipParallel,
+    ZipParallelTip,
     ZipParallelCompatHint,
     LabelEncryption,
     PasswordHintBlank,

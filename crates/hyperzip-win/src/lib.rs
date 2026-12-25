@@ -18,6 +18,8 @@ pub mod cpu;
 pub mod dpapi;
 pub mod drag_drop;
 pub mod fs_io;
+#[cfg(windows)]
+pub mod gf16_gpu;
 pub mod hello;
 pub mod lzms;
 pub mod motw;

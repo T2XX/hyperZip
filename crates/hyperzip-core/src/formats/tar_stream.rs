@@ -7,6 +7,11 @@
 
 use crate::encoding::{decode_filename, EncodingChoice};
 use crate::error::{HyperError, HyperResult};
+use crate::formats::zip_engine::create::{deflate_raw_chunk, DEFLATE_WINDOW_BYTES};
+use crate::scheduler::{
+    build_hybrid_thread_pool, flush_buffered_writes, BufferedExtractFile,
+    PARALLEL_WRITE_BATCH_BYTES, PARALLEL_WRITE_BATCH_FILES, PARALLEL_WRITE_MAX_FILE_BYTES,
+};
 use crate::security::{sanitize_archive_path, validate_symlink_target, ZipBombGuard};
 use crate::smart::InputFile;
 use crate::split::MultiVolumeReader;
@@ -15,6 +20,8 @@ use crate::types::{
     CorruptEntryReport, ExtractOptions, ExtractReport, FaultPolicy, OverwritePolicy,
     ProgressCallback, ProgressEvent, TestReport,
 };
+use hyperzip_win::cpu::CoreMode;
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -221,11 +228,29 @@ pub fn create_tar_or_stream(
     let out_file = File::create(output_path)?;
     let buf_writer = BufWriter::with_capacity(512 * 1024, out_file);
 
-    let level = opts.level.unwrap_or(match opts.preset {
-        CompressionPreset::Fast => 3,
-        CompressionPreset::Balanced => 9,
-        CompressionPreset::Ultra => 19,
-        CompressionPreset::Custom => 6,
+    let total_input_bytes: u64 = files.iter().filter(|f| !f.is_dir).map(|f| f.size).sum();
+
+    let level = opts.level.unwrap_or(match format {
+        // Gzip has only levels 0-9: keep balanced/ultra distinct instead of clamping both to 9.
+        ArchiveFormat::TarGz | ArchiveFormat::Gz => match opts.preset {
+            CompressionPreset::Fast => 3,
+            CompressionPreset::Balanced => 6,
+            CompressionPreset::Ultra => 9,
+            CompressionPreset::Custom => 6,
+        },
+        // Fast Zstd pairs level 1 with long-distance matching below to prioritize speed.
+        ArchiveFormat::TarZst | ArchiveFormat::Zst => match opts.preset {
+            CompressionPreset::Fast => 1,
+            CompressionPreset::Balanced => 9,
+            CompressionPreset::Ultra => 19,
+            CompressionPreset::Custom => 6,
+        },
+        _ => match opts.preset {
+            CompressionPreset::Fast => 3,
+            CompressionPreset::Balanced => 9,
+            CompressionPreset::Ultra => 19,
+            CompressionPreset::Custom => 6,
+        },
     });
 
     let threads = opts.threads.unwrap_or_else(|| {
@@ -234,12 +259,32 @@ pub fn create_tar_or_stream(
             .unwrap_or(4)
     }) as u32;
 
+    // Enable Zstd long-distance matching for all standard presets, including fast, so
+    // repeated content across large files / duplicated trees is still referenced at high ratios.
+    // Pick the smallest power-of-two window that covers the input (capped at 128 MiB)
+    // to avoid paying the full long-mode memory cost on small corpora.
+    let zstd_ldm_window: Option<u32> = if opts.level.is_none()
+        && matches!(
+            opts.preset,
+            CompressionPreset::Fast | CompressionPreset::Balanced | CompressionPreset::Ultra
+        )
+        && total_input_bytes > 2 * 1024 * 1024
+    {
+        let mut window_log = 21u32;
+        while window_log < 27 && (1u64 << window_log) < total_input_bytes {
+            window_log += 1;
+        }
+        Some(window_log)
+    } else {
+        None
+    };
+
     if is_single_stream_format(format) {
         let first_file = files.iter().find(|f| !f.is_dir).ok_or_else(|| {
             HyperError::InvalidArgument("No input file for single-stream compression".into())
         })?;
         let mut src = crate::progress::ProgressReader::new(
-            File::open(&first_file.disk_path)?,
+            hyperzip_win::fs_io::open_sequential_read(&first_file.disk_path)?,
             progress,
             "compress-stream",
             &first_file.archive_path,
@@ -249,7 +294,15 @@ pub fn create_tar_or_stream(
             first_file.size,
             start,
         );
-        let mut encoder = make_stream_encoder(buf_writer, format, level, threads)?;
+        let mut encoder = make_stream_encoder(
+            buf_writer,
+            format,
+            level,
+            threads,
+            zstd_ldm_window,
+            total_input_bytes,
+            opts.core_mode,
+        )?;
         let mut buf = vec![0u8; 512 * 1024];
         loop {
             cancel.check()?;
@@ -265,11 +318,19 @@ pub fn create_tar_or_stream(
     }
 
     // Compound TAR streaming pipeline: tar::Builder -> StreamEncoder -> BufWriter -> File
-    let encoder = make_stream_encoder(buf_writer, format, level, threads)?;
+    let encoder = make_stream_encoder(
+        buf_writer,
+        format,
+        level,
+        threads,
+        zstd_ldm_window,
+        total_input_bytes,
+        opts.core_mode,
+    )?;
     let mut tar_builder = tar::Builder::new(encoder);
 
     let total_entries = files.len();
-    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    let total_bytes = total_input_bytes;
     let mut processed_bytes = 0u64;
 
     for (idx, item) in files.iter().enumerate() {
@@ -289,7 +350,7 @@ pub fn create_tar_or_stream(
                 header.set_cksum();
                 tar_builder.append_data(&mut header, &arc_name, std::io::empty())?;
             } else {
-                let f = File::open(&item.disk_path)?;
+                let f = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
                 let len = f.metadata()?.len();
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_mode(0o644);
@@ -314,7 +375,7 @@ pub fn create_tar_or_stream(
         } else {
             // `append_file` only accepts `&mut File`, so build the header from
             // fs metadata ourselves to feed a ProgressReader into `append_data`.
-            let f = File::open(&item.disk_path)?;
+            let f = hyperzip_win::fs_io::open_sequential_read(&item.disk_path)?;
             let meta = f.metadata()?;
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
@@ -361,9 +422,187 @@ pub fn create_tar_or_stream(
     Ok(std::fs::metadata(output_path)?.len())
 }
 
+/// Chunk size bounds for pigz-style parallel Gzip. Small chunks expose more
+/// parallelism on medium inputs; large chunks avoid per-chunk overhead on huge ones.
+const GZIP_MT_CHUNK_MIN_BYTES: usize = 128 * 1024;
+const GZIP_MT_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+const GZIP_MT_WORKERS_MAX: usize = 32;
+
+fn adaptive_gzip_chunk_bytes(total_input_bytes: u64, workers: usize) -> usize {
+    // Aim for ~3 chunks per worker so the final batch does not leave cores idle.
+    let target = total_input_bytes / (workers.max(1) as u64 * 3).max(1);
+    let clamped = target.clamp(
+        GZIP_MT_CHUNK_MIN_BYTES as u64,
+        GZIP_MT_CHUNK_MAX_BYTES as u64,
+    ) as usize;
+    // Align down to 64 KiB to keep chunk boundaries cache/page friendly.
+    (clamped & !(64 * 1024 - 1)).max(GZIP_MT_CHUNK_MIN_BYTES)
+}
+
+/// Pigz-style multi-threaded Gzip writer: buffers input into adaptive chunks and
+/// compresses them in parallel into ONE standard Deflate stream (each non-final
+/// chunk ends with a byte-aligned Sync flush and carries the previous chunk's
+/// trailing 32 KiB as a preset dictionary), wrapped in a single Gzip member.
+struct ParallelGzipWriter<W: Write> {
+    inner: W,
+    level: u32,
+    threads: usize,
+    core_mode: CoreMode,
+    pool: Option<rayon::ThreadPool>,
+    chunk_bytes: usize,
+    cur: Vec<u8>,
+    pending: Vec<Vec<u8>>,
+    prev_tail: Vec<u8>,
+    crc: crc32fast::Hasher,
+    total_in: u64,
+    chunk_index: usize,
+    in_flight: usize,
+}
+
+impl<W: Write> ParallelGzipWriter<W> {
+    fn new(
+        mut inner: W,
+        level: u32,
+        threads: usize,
+        core_mode: CoreMode,
+        total_input_bytes: u64,
+    ) -> HyperResult<Self> {
+        // Standard Gzip header: magic, CM=deflate, no flags, zero mtime, XFL=0, OS=unknown.
+        inner.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff])?;
+        let workers = threads.clamp(1, GZIP_MT_WORKERS_MAX);
+        let chunk_bytes = adaptive_gzip_chunk_bytes(total_input_bytes, workers);
+        Ok(Self {
+            inner,
+            level: level.min(9),
+            threads: workers,
+            core_mode,
+            pool: None,
+            chunk_bytes,
+            cur: Vec::with_capacity(chunk_bytes),
+            pending: Vec::with_capacity(workers),
+            prev_tail: Vec::with_capacity(DEFLATE_WINDOW_BYTES),
+            crc: crc32fast::Hasher::new(),
+            total_in: 0,
+            chunk_index: 0,
+            in_flight: workers,
+        })
+    }
+
+    fn compress_batch(&mut self, is_final: bool) -> HyperResult<()> {
+        if self.pending.is_empty() {
+            if !is_final {
+                return Ok(());
+            }
+            // Every earlier chunk ended with a Sync flush (BFINAL=0); emit an empty
+            // final block so the Deflate stream is properly terminated.
+            self.pending.push(Vec::new());
+        }
+        let chunks = std::mem::take(&mut self.pending);
+        let base_index = self.chunk_index;
+        self.chunk_index += chunks.len();
+        let level = self.level;
+        let prev_tail = &self.prev_tail;
+        let last_j = chunks.len() - 1;
+
+        let compress_one = |j: usize, c: &[u8]| -> HyperResult<Vec<u8>> {
+            let is_last = is_final && j == last_j;
+            let dict: Option<&[u8]> = if base_index + j == 0 {
+                None
+            } else if j == 0 {
+                Some(prev_tail.as_slice())
+            } else {
+                let prev = &chunks[j - 1];
+                let tail_start = prev.len().saturating_sub(DEFLATE_WINDOW_BYTES);
+                Some(&prev[tail_start..])
+            };
+            deflate_raw_chunk(c, level, dict, is_last)
+        };
+
+        let results: Vec<HyperResult<Vec<u8>>> = if chunks.len() > 1 && self.threads > 1 {
+            if self.pool.is_none() {
+                self.pool = build_hybrid_thread_pool(Some(self.threads), self.core_mode).ok();
+            }
+            if let Some(pool) = &self.pool {
+                pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .enumerate()
+                        .map(|(j, c)| compress_one(j, c))
+                        .collect()
+                })
+            } else {
+                chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(j, c)| compress_one(j, c))
+                    .collect()
+            }
+        } else {
+            chunks
+                .iter()
+                .enumerate()
+                .map(|(j, c)| compress_one(j, c))
+                .collect()
+        };
+
+        if let Some(last_chunk) = chunks.last() {
+            let tail_start = last_chunk.len().saturating_sub(DEFLATE_WINDOW_BYTES);
+            self.prev_tail.clear();
+            self.prev_tail.extend_from_slice(&last_chunk[tail_start..]);
+        }
+        for res in results {
+            let comp = res?;
+            self.inner.write_all(&comp)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> HyperResult<W> {
+        if !self.cur.is_empty() {
+            let tail = std::mem::take(&mut self.cur);
+            self.pending.push(tail);
+        }
+        self.compress_batch(true)?;
+        let crc = self.crc.clone().finalize();
+        let mut trailer = [0u8; 8];
+        trailer[0..4].copy_from_slice(&crc.to_le_bytes());
+        trailer[4..8].copy_from_slice(&(self.total_in as u32).to_le_bytes());
+        self.inner.write_all(&trailer)?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ParallelGzipWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.crc.update(buf);
+        self.total_in += buf.len() as u64;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let space = self.chunk_bytes - self.cur.len();
+            let take = space.min(rest.len());
+            self.cur.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.cur.len() == self.chunk_bytes {
+                let chunk = std::mem::replace(&mut self.cur, Vec::with_capacity(self.chunk_bytes));
+                self.pending.push(chunk);
+                if self.pending.len() >= self.in_flight {
+                    self.compress_batch(false)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 enum StreamEncoder<W: Write> {
     Raw(W),
-    Gzip(flate2::write::GzEncoder<W>),
+    Gzip(ParallelGzipWriter<W>),
     Zstd(zstd::stream::write::Encoder<'static, W>),
     Xz(xz2::write::XzEncoder<W>),
     Bzip2(bzip2::write::BzEncoder<W>),
@@ -438,15 +677,21 @@ fn make_stream_encoder<W: Write>(
     format: ArchiveFormat,
     level: i32,
     threads: u32,
+    zstd_ldm_window: Option<u32>,
+    total_input_bytes: u64,
+    core_mode: CoreMode,
 ) -> HyperResult<StreamEncoder<W>> {
     match format {
         ArchiveFormat::Tar => Ok(StreamEncoder::Raw(writer)),
         ArchiveFormat::TarGz | ArchiveFormat::Gz => {
             let lv = level.clamp(0, 9) as u32;
-            Ok(StreamEncoder::Gzip(flate2::write::GzEncoder::new(
+            Ok(StreamEncoder::Gzip(ParallelGzipWriter::new(
                 writer,
-                flate2::Compression::new(lv),
-            )))
+                lv,
+                threads.max(1) as usize,
+                core_mode,
+                total_input_bytes,
+            )?))
         }
         ArchiveFormat::TarZst | ArchiveFormat::Zst => {
             let lv = level.clamp(1, 22);
@@ -454,6 +699,10 @@ fn make_stream_encoder<W: Write>(
                 .map_err(|e| HyperError::Codec(format!("Zstd encoder init failed: {e}")))?;
             // Enable native multi-threaded Zstd frame compression!
             let _ = enc.multithread(threads.clamp(1, 64));
+            if let Some(window_log) = zstd_ldm_window {
+                let _ = enc.window_log(window_log);
+                let _ = enc.long_distance_matching(true);
+            }
             Ok(StreamEncoder::Zstd(enc))
         }
         ArchiveFormat::TarXz | ArchiveFormat::Xz => {
@@ -559,6 +808,9 @@ pub fn extract_tar_or_stream(
     let mut skipped_corrupt = Vec::new();
     let mut warnings = Vec::new();
     let mut buf = vec![0u8; 256 * 1024];
+    let write_pool = build_hybrid_thread_pool(opts.threads, opts.core_mode)?;
+    let mut write_batch: Vec<BufferedExtractFile> = Vec::new();
+    let mut write_batch_bytes = 0usize;
 
     let entries = tar
         .entries()
@@ -624,7 +876,19 @@ pub fn extract_tar_or_stream(
             continue;
         };
 
-        let mut out_file = hyperzip_win::fs_io::create_preallocated_file(&out_path, size)?;
+        let buffered = size <= PARALLEL_WRITE_MAX_FILE_BYTES;
+        let mut out_file = if buffered {
+            None
+        } else {
+            Some(hyperzip_win::fs_io::create_preallocated_file(
+                &out_path, size,
+            )?)
+        };
+        let mut data_buf: Vec<u8> = if buffered {
+            Vec::with_capacity(size as usize)
+        } else {
+            Vec::new()
+        };
         let mut entry_written = 0u64;
         loop {
             cancel.check()?;
@@ -634,7 +898,25 @@ pub fn extract_tar_or_stream(
             }
             entry_written += n as u64;
             guard.record_written_bytes(&decoded, n as u64, entry_written, 0)?;
-            out_file.write_all(&buf[..n])?;
+            if let Some(out_file) = out_file.as_mut() {
+                out_file.write_all(&buf[..n])?;
+            } else {
+                data_buf.extend_from_slice(&buf[..n]);
+            }
+        }
+        if buffered {
+            write_batch_bytes += data_buf.len();
+            write_batch.push(BufferedExtractFile {
+                path: out_path,
+                size: entry_written,
+                data: data_buf,
+            });
+            if write_batch.len() >= PARALLEL_WRITE_BATCH_FILES
+                || write_batch_bytes >= PARALLEL_WRITE_BATCH_BYTES
+            {
+                flush_buffered_writes(&write_pool, &mut write_batch)?;
+                write_batch_bytes = 0;
+            }
         }
 
         extracted_files += 1;
@@ -656,6 +938,8 @@ pub fn extract_tar_or_stream(
             });
         }
     }
+
+    flush_buffered_writes(&write_pool, &mut write_batch)?;
 
     Ok(ExtractReport {
         output_dir: dest_root.to_path_buf(),

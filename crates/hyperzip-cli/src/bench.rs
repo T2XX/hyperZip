@@ -776,7 +776,7 @@ fn print_human_baseline(b: &BaselineJson, synthetic: bool) {
         );
     }
     println!(
-        "  ZIP Compress (Fast/Zstd):      {} ms -> {}",
+        "  ZIP Compress (Fast/Deflate):   {} ms -> {}",
         b.zip_compress_ms,
         format_bytes(b.zip_archive_bytes)
     );

@@ -105,7 +105,7 @@ fn resolve_zip_method(
     }
 }
 
-mod create;
+pub(crate) mod create;
 mod extract;
 mod list;
 mod modify;
@@ -122,15 +122,13 @@ pub use salvage::salvage_damaged_zip;
 pub use verify::test_zip;
 
 #[cfg(test)]
-use create::write_mt_zstd_temp_zip;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use create::{write_mt_zstd_stream, ZipStreamWriter};
     use tempfile::tempdir;
 
     #[test]
-    fn debug_dump_mt_temp_zip_bytes() {
+    fn mt_zstd_stream_layout_is_valid_lfh_and_cd() {
         let dir = tempdir().unwrap();
         let src = dir.path().join("dbg.bin");
         let data: Vec<u8> = (0..17 * 1024 * 1024usize)
@@ -143,29 +141,30 @@ mod tests {
             size: data.len() as u64,
             is_dir: false,
         };
-        let tmp = tempfile::Builder::new()
-            .prefix(".dbg-mt-")
-            .suffix(".zip")
-            .tempfile_in(dir.path())
+        let out_path = dir.path().join("stream_out.zip");
+        {
+            let f = File::create(&out_path).unwrap();
+            let mut w = ZipStreamWriter::new(BufWriter::with_capacity(65536, f));
+            write_mt_zstd_stream(
+                &mut w,
+                &item,
+                "dbg.bin",
+                15,
+                4,
+                hyperzip_win::cpu::CoreMode::All,
+                false,
+                &CancelToken::new(),
+                None,
+                Instant::now(),
+                1,
+                1,
+                0,
+                data.len() as u64,
+            )
             .unwrap();
-        write_mt_zstd_temp_zip(
-            &tmp,
-            &item,
-            "dbg.bin",
-            15,
-            4,
-            hyperzip_win::cpu::CoreMode::All,
-            false,
-            &CancelToken::new(),
-            None,
-            Instant::now(),
-            1,
-            1,
-            0,
-            data.len() as u64,
-        )
-        .unwrap();
-        let bytes = std::fs::read(tmp.path()).unwrap();
+            w.finish().unwrap();
+        }
+        let bytes = std::fs::read(&out_path).unwrap();
         // Structural check: local header name must be the archive name, followed
         // immediately by the first zstd frame magic (28 b5 2f fd).
         assert_eq!(&bytes[30..37], b"dbg.bin", "LFH name corrupted");
@@ -178,6 +177,45 @@ mod tests {
         let eocd_at = bytes.len() - 22;
         let cd_size = u32::from_le_bytes(bytes[eocd_at + 12..eocd_at + 16].try_into().unwrap());
         assert_eq!(cd_size as usize, 46 + 7, "EOCD cd_size wrong");
+
+        // Full roundtrip verification via the normal extractor (relaxed ratio cap
+        // because the periodic test pattern compresses above the default 100x guard).
+        let dest = dir.path().join("out");
+        let mut ex_opts = ExtractOptions::default();
+        ex_opts.security.max_compression_ratio = 1_000_000.0;
+        extract_zip(&out_path, &dest, &ex_opts, &[], &CancelToken::new(), None).unwrap();
+        assert_eq!(std::fs::read(dest.join("dbg.bin")).unwrap(), data);
+    }
+
+    #[test]
+    fn zip_stream_writer_handles_zip64_entry_count_and_comments() {
+        let mut w = ZipStreamWriter::new(Cursor::new(Vec::new()));
+        w.set_comment("hzip test comment");
+        let raw = b"hello";
+        let crc = crc32fast::hash(raw);
+        for i in 0..65_540u32 {
+            w.write_raw_entry(
+                &format!("f{i}.bin"),
+                0,
+                10,
+                0,
+                0,
+                crc,
+                raw,
+                raw.len() as u64,
+            )
+            .unwrap();
+        }
+        let cur = w.finish().unwrap();
+        let bytes = cur.into_inner();
+        let mut za = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(za.len(), 65_540);
+        assert_eq!(za.comment().to_vec(), b"hzip test comment");
+        let mut entry = za.by_name("f65539.bin").unwrap();
+        assert_eq!(entry.size(), 5);
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut s).unwrap();
+        assert_eq!(s, "hello");
     }
 
     #[test]
@@ -264,6 +302,42 @@ mod tests {
 
         let (_, entries) = list_zip(&out, EncodingChoice::Auto).unwrap();
         assert_eq!(entries.len(), 1);
+        let got = read_zip_entry_bytes(&out, entries[0].index, &[], usize::MAX).unwrap();
+        assert_eq!(got.len(), data.len());
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn mt_deflate_large_file_roundtrip_matches_source_bytes() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("big_mt_deflate.txt");
+        // 17 MiB (> 16 MiB cutoff) of compressible text spanning 5 chunks.
+        let mut data = Vec::with_capacity(17 * 1024 * 1024 + 64);
+        let mut i = 0usize;
+        while data.len() < 17 * 1024 * 1024 {
+            data.extend_from_slice(format!("hyperzip-mt-deflate-line-{i:08x}\n").as_bytes());
+            i += 1;
+        }
+        std::fs::write(&src, &data).unwrap();
+        let files = vec![InputFile {
+            disk_path: src.clone(),
+            archive_path: "big_mt_deflate.txt".to_string(),
+            size: data.len() as u64,
+            is_dir: false,
+        }];
+
+        let opts = CompressOptions {
+            codec: CodecChoice::Deflate,
+            level: Some(6),
+            threads: Some(4),
+            ..Default::default()
+        };
+        let out = dir.path().join("out_mt_deflate.zip");
+        create_zip(&out, &files, &opts, &CancelToken::new(), None).unwrap();
+
+        let (_, entries) = list_zip(&out, EncodingChoice::Auto).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].compressed_size < data.len() as u64 / 4);
         let got = read_zip_entry_bytes(&out, entries[0].index, &[], usize::MAX).unwrap();
         assert_eq!(got.len(), data.len());
         assert_eq!(got, data);

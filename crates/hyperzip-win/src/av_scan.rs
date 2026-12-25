@@ -25,139 +25,159 @@ impl ScanVerdict {
 
 /// Scan an in-memory buffer using Windows AMSI (`amsi.dll`).
 ///
-/// Safe runtime dynamic loading ensures no hard link dependency on Windows Server/LTSC
-/// systems without AMSI, and gracefully returns `ScanVerdict::Unavailable` if disabled.
+/// The AMSI module, API table and context are initialized once per process and reused
+/// across scans (a fresh session per buffer), avoiding repeated DLL load/init overhead
+/// when scanning thousands of extracted files.
 pub fn scan_buffer_amsi(content_name: &str, data: &[u8]) -> ScanVerdict {
     #[cfg(windows)]
     {
-        use core::ffi::c_void;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::FreeLibrary;
-        use windows::Win32::System::LibraryLoader::{
-            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        };
-
-        if data.is_empty() {
-            return ScanVerdict::Clean;
-        }
-
-        // AMSI_RESULT values per Microsoft docs:
-        // 0 = CLEAN, 1 = NOT_DETECTED, >= 32768 (0x8000) = DETECTED
-        const AMSI_RESULT_DETECTED: u32 = 32768;
-
-        type AmsiInitializeFn =
-            unsafe extern "system" fn(app_name: *const u16, context: *mut *mut c_void) -> i32;
-        type AmsiOpenSessionFn =
-            unsafe extern "system" fn(context: *mut c_void, session: *mut *mut c_void) -> i32;
-        type AmsiScanBufferFn = unsafe extern "system" fn(
-            context: *mut c_void,
-            buffer: *const c_void,
-            length: u32,
-            content_name: *const u16,
-            session: *mut c_void,
-            result: *mut u32,
-        ) -> i32;
-        type AmsiCloseSessionFn =
-            unsafe extern "system" fn(context: *mut c_void, session: *mut c_void);
-        type AmsiUninitializeFn = unsafe extern "system" fn(context: *mut c_void);
-
-        unsafe {
-            let dll_name: Vec<u16> = "amsi.dll\0".encode_utf16().collect();
-            let module = match LoadLibraryExW(
-                PCWSTR(dll_name.as_ptr()),
-                None,
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            ) {
-                Ok(m) => m,
-                Err(_) => {
-                    return ScanVerdict::Unavailable {
-                        reason: "amsi.dll not available".to_string(),
-                    };
-                }
-            };
-
-            let init_ptr = GetProcAddress(module, windows::core::s!("AmsiInitialize"));
-            let open_ptr = GetProcAddress(module, windows::core::s!("AmsiOpenSession"));
-            let scan_ptr = GetProcAddress(module, windows::core::s!("AmsiScanBuffer"));
-            let close_ptr = GetProcAddress(module, windows::core::s!("AmsiCloseSession"));
-            let uninit_ptr = GetProcAddress(module, windows::core::s!("AmsiUninitialize"));
-
-            let (Some(init_p), Some(open_p), Some(scan_p), Some(close_p), Some(uninit_p)) =
-                (init_ptr, open_ptr, scan_ptr, close_ptr, uninit_ptr)
-            else {
-                let _ = FreeLibrary(module);
-                return ScanVerdict::Unavailable {
-                    reason: "AMSI exports incomplete".to_string(),
-                };
-            };
-
-            let amsi_init: AmsiInitializeFn = std::mem::transmute(init_p);
-            let amsi_open: AmsiOpenSessionFn = std::mem::transmute(open_p);
-            let amsi_scan: AmsiScanBufferFn = std::mem::transmute(scan_p);
-            let amsi_close: AmsiCloseSessionFn = std::mem::transmute(close_p);
-            let amsi_uninit: AmsiUninitializeFn = std::mem::transmute(uninit_p);
-
-            let app_w: Vec<u16> = "HyperZip\0".encode_utf16().collect();
-            let mut ctx: *mut c_void = std::ptr::null_mut();
-            let hr = amsi_init(app_w.as_ptr(), &mut ctx);
-            if hr < 0 || ctx.is_null() {
-                let _ = FreeLibrary(module);
-                return ScanVerdict::Unavailable {
-                    reason: format!("AmsiInitialize failed (0x{:08x})", hr as u32),
-                };
-            }
-
-            let mut session: *mut c_void = std::ptr::null_mut();
-            let hr_sess = amsi_open(ctx, &mut session);
-            if hr_sess < 0 {
-                amsi_uninit(ctx);
-                let _ = FreeLibrary(module);
-                return ScanVerdict::Error {
-                    message: format!("AmsiOpenSession failed (0x{:08x})", hr_sess as u32),
-                };
-            }
-
-            let name_w: Vec<u16> = content_name
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-
-            // AMSI takes u32 length; scan up to u32::MAX (in practice preview/stream chunks are <= tens of MB).
-            let len = data.len().min(u32::MAX as usize) as u32;
-            let mut result: u32 = 0;
-            let hr_scan = amsi_scan(
-                ctx,
-                data.as_ptr() as *const c_void,
-                len,
-                name_w.as_ptr(),
-                session,
-                &mut result,
-            );
-
-            amsi_close(ctx, session);
-            amsi_uninit(ctx);
-            let _ = FreeLibrary(module);
-
-            if hr_scan < 0 {
-                return ScanVerdict::Error {
-                    message: format!("AmsiScanBuffer failed (0x{:08x})", hr_scan as u32),
-                };
-            }
-
-            if result >= AMSI_RESULT_DETECTED {
-                ScanVerdict::Malicious {
-                    detail: format!("AMSI flagged '{}' (result={result})", content_name),
-                }
-            } else {
-                ScanVerdict::Clean
-            }
-        }
+        amsi_cache::scan(content_name, data)
     }
     #[cfg(not(windows))]
     {
         let _ = (content_name, data);
         ScanVerdict::Unavailable {
             reason: "AMSI is Windows-only".to_string(),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod amsi_cache {
+    use super::ScanVerdict;
+    use core::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    // AMSI_RESULT values per Microsoft docs:
+    // 0 = CLEAN, 1 = NOT_DETECTED, >= 32768 (0x8000) = DETECTED
+    const AMSI_RESULT_DETECTED: u32 = 32768;
+
+    type AmsiInitializeFn =
+        unsafe extern "system" fn(app_name: *const u16, context: *mut *mut c_void) -> i32;
+    type AmsiOpenSessionFn =
+        unsafe extern "system" fn(context: *mut c_void, session: *mut *mut c_void) -> i32;
+    type AmsiScanBufferFn = unsafe extern "system" fn(
+        context: *mut c_void,
+        buffer: *const c_void,
+        length: u32,
+        content_name: *const u16,
+        session: *mut c_void,
+        result: *mut u32,
+    ) -> i32;
+    type AmsiCloseSessionFn = unsafe extern "system" fn(context: *mut c_void, session: *mut c_void);
+
+    struct AmsiApi {
+        context: *mut c_void,
+        open_session: AmsiOpenSessionFn,
+        scan_buffer: AmsiScanBufferFn,
+        close_session: AmsiCloseSessionFn,
+    }
+
+    // The process-wide AMSI context is designed to be shared; each scan opens its own session.
+    unsafe impl Send for AmsiApi {}
+    unsafe impl Sync for AmsiApi {}
+
+    static API: OnceLock<Result<AmsiApi, String>> = OnceLock::new();
+
+    fn load_api() -> Result<AmsiApi, String> {
+        let dll_name: Vec<u16> = "amsi.dll\0".encode_utf16().collect();
+        let module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(dll_name.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map_err(|_| "amsi.dll not available".to_string())?;
+
+        unsafe {
+            let init_ptr = GetProcAddress(module, windows::core::s!("AmsiInitialize"));
+            let open_ptr = GetProcAddress(module, windows::core::s!("AmsiOpenSession"));
+            let scan_ptr = GetProcAddress(module, windows::core::s!("AmsiScanBuffer"));
+            let close_ptr = GetProcAddress(module, windows::core::s!("AmsiCloseSession"));
+
+            let (Some(init_p), Some(open_p), Some(scan_p), Some(close_p)) =
+                (init_ptr, open_ptr, scan_ptr, close_ptr)
+            else {
+                return Err("AMSI exports incomplete".to_string());
+            };
+
+            let amsi_init: AmsiInitializeFn = std::mem::transmute(init_p);
+            let amsi_open: AmsiOpenSessionFn = std::mem::transmute(open_p);
+            let amsi_scan: AmsiScanBufferFn = std::mem::transmute(scan_p);
+            let amsi_close: AmsiCloseSessionFn = std::mem::transmute(close_p);
+
+            let app_w: Vec<u16> = "HyperZip\0".encode_utf16().collect();
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            let hr = amsi_init(app_w.as_ptr(), &mut ctx);
+            if hr < 0 || ctx.is_null() {
+                return Err(format!("AmsiInitialize failed (0x{:08x})", hr as u32));
+            }
+
+            Ok(AmsiApi {
+                context: ctx,
+                open_session: amsi_open,
+                scan_buffer: amsi_scan,
+                close_session: amsi_close,
+            })
+        }
+    }
+
+    pub(super) fn scan(content_name: &str, data: &[u8]) -> ScanVerdict {
+        if data.is_empty() {
+            return ScanVerdict::Clean;
+        }
+        let api = match API.get_or_init(load_api) {
+            Ok(api) => api,
+            Err(reason) => {
+                return ScanVerdict::Unavailable {
+                    reason: reason.clone(),
+                }
+            }
+        };
+
+        let mut session: *mut c_void = std::ptr::null_mut();
+        let hr_sess = unsafe { (api.open_session)(api.context, &mut session) };
+        if hr_sess < 0 {
+            return ScanVerdict::Error {
+                message: format!("AmsiOpenSession failed (0x{:08x})", hr_sess as u32),
+            };
+        }
+
+        let name_w: Vec<u16> = content_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let len = data.len().min(u32::MAX as usize) as u32;
+        let mut result: u32 = 0;
+        let hr_scan = unsafe {
+            (api.scan_buffer)(
+                api.context,
+                data.as_ptr() as *const c_void,
+                len,
+                name_w.as_ptr(),
+                session,
+                &mut result,
+            )
+        };
+        unsafe { (api.close_session)(api.context, session) };
+
+        if hr_scan < 0 {
+            return ScanVerdict::Error {
+                message: format!("AmsiScanBuffer failed (0x{:08x})", hr_scan as u32),
+            };
+        }
+
+        if result >= AMSI_RESULT_DETECTED {
+            ScanVerdict::Malicious {
+                detail: format!("AMSI flagged '{}' (result={result})", content_name),
+            }
+        } else {
+            ScanVerdict::Clean
         }
     }
 }

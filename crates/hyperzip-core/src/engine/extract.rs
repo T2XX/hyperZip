@@ -9,6 +9,7 @@ use crate::types::{
     ArchiveEntry, ArchiveFormat, ArchiveInfo, CancelToken, ExtractOptions, ExtractReport,
     ProgressCallback, TestReport,
 };
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 impl HyperEngine {
@@ -181,16 +182,19 @@ impl HyperEngine {
         // Propagate Mark of the Web (`:Zone.Identifier`) from source archive to every extracted file
         if opts.security.propagate_motw {
             if let Ok(Some(zone)) = hyperzip_win::motw::read_zone_identifier(archive_path) {
-                let mut motw_count = 0usize;
-                for entry in walkdir::WalkDir::new(&effective_dest).into_iter().flatten() {
-                    if entry.file_type().is_file() {
-                        if let Ok(true) =
-                            hyperzip_win::motw::write_zone_identifier(entry.path(), &zone)
-                        {
-                            motw_count += 1;
-                        }
-                    }
-                }
+                let motw_count = walkdir::WalkDir::new(&effective_dest)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.file_type().is_file())
+                    .map(|e| e.into_path())
+                    .par_bridge()
+                    .filter(|path| {
+                        matches!(
+                            hyperzip_win::motw::write_zone_identifier(path, &zone),
+                            Ok(true)
+                        )
+                    })
+                    .count();
                 if motw_count > 0 && zone.is_untrusted_origin() {
                     report.warnings.push(format!(
                         "MotW (ZoneId={}) propagated to {} extracted file(s)",
@@ -204,20 +208,25 @@ impl HyperEngine {
         // Optional AMSI in-memory scan for small/medium extracted files when enabled
         if opts.security.amsi_scan_enabled {
             const MAX_AMSI_SCAN_FILE: u64 = 16 * 1024 * 1024; // 16 MiB cap per file
-            for entry in walkdir::WalkDir::new(&effective_dest).into_iter().flatten() {
-                if !entry.file_type().is_file() {
+            let candidates: Vec<PathBuf> = walkdir::WalkDir::new(&effective_dest)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect();
+            for path in candidates {
+                let Ok(meta) = std::fs::metadata(&path) else {
                     continue;
-                }
-                let Ok(meta) = entry.metadata() else { continue };
+                };
                 if meta.len() == 0 || meta.len() > MAX_AMSI_SCAN_FILE {
                     continue;
                 }
-                if let Ok(buf) = std::fs::read(entry.path()) {
-                    let name = entry.path().to_string_lossy();
+                if let Ok(buf) = std::fs::read(&path) {
+                    let name = path.to_string_lossy();
                     if let hyperzip_win::av_scan::ScanVerdict::Malicious { detail } =
                         hyperzip_win::av_scan::scan_buffer_amsi(&name, &buf)
                     {
-                        let _ = std::fs::remove_file(entry.path());
+                        let _ = std::fs::remove_file(&path);
                         return Err(HyperError::ThreatDetected(detail));
                     }
                 }
